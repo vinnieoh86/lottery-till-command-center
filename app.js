@@ -462,7 +462,8 @@ function createDefaultState() {
     pinSettings: {
       admin: "1986",
       user: "",
-      users: [],
+      users: [{ name: "Ja Maya", pin: "5682" }],
+      jaMayaProvisioned: true,
     },
     uiSettings: {
       mobileEntryDock: "bottom",
@@ -637,7 +638,8 @@ function normalizeStoredState(parsed = {}, mergeStandalone = true) {
     pinSettings: {
       admin: parsed.pinSettings?.admin || "1986",
       user: parsed.pinSettings?.user || "",
-      users: mergePinUsers(parsed.pinSettings?.users || []),
+      users: mergePinUsers(parsed.pinSettings?.users || [], parsed.pinSettings?.jaMayaProvisioned ? [] : [{ name: "Ja Maya", pin: "5682" }]),
+      jaMayaProvisioned: true,
     },
     uiSettings: {
       mobileEntryDock: parsed.uiSettings?.mobileEntryDock || "bottom",
@@ -1517,6 +1519,8 @@ async function saveCloudState() {
   mergeLatestCloudCashCounts(latestRows?.[0]?.state);
   mergeLatestCloudInventory(latestRows?.[0]?.state);
   mergeLatestCloudInventoryTimeline(latestRows?.[0]?.state);
+  // Preserve employee PINs added on another device during a cloud save.
+  state.pinSettings.users = mergePinUsers(latestRows?.[0]?.state?.pinSettings?.users || [], state.pinSettings?.users || []);
   const saveTimestamp = new Date().toISOString();
   // Store in state so realtime echo check (payloadSaveTs === state._ownSaveTimestamp) works
   state._ownSaveTimestamp = saveTimestamp;
@@ -1858,6 +1862,7 @@ async function loadCloudState(options = {}) {
         ...(state.pinSettings?.users || []),
         ...(cloudState.pinSettings?.users || []),
       ]),
+      jaMayaProvisioned: true,
     };
     // Merge savedOrders: union of local + cloud by id, keep newest savedAt per id, cap at 24
     const localOrders = state.savedOrders || [];
