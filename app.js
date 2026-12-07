@@ -22,17 +22,19 @@ const ticketRules = {
   50: 30,
 };
 
-const AUTHORITATIVE_INVENTORY_DATE = "2026-10-09";
-const AUTHORITATIVE_INVENTORY_VERSION = "inventory-baseline-2026-10-09-v1";
+const AUTHORITATIVE_INVENTORY_DATE = "2026-12-06";
+const AUTHORITATIVE_INVENTORY_VERSION = "inventory-master-2026-12-06-v1";
+const AUTHORITATIVE_INVENTORY_UPDATED_AT = "2026-12-07T16:23:08.000Z";
+const INVENTORY_SYNC_VERSION = 5;
 const AUTHORITATIVE_INVENTORY = [
   { box: "1", bookNumber: "1091", name: "MILLIONAIRE BLOWOUT", value: 50 },
-  { box: "2", bookNumber: "1056", name: "$1,000,000 CASHWORD", value: 20 },
-  { box: "3", bookNumber: "1079", name: "WILD CASH TRIPLER", value: 30 },
-  { box: "4", bookNumber: "1084", name: "$1,000,000 STACKED", value: 20 },
+  { box: "2", bookNumber: "1102", name: "ULTIMATE 777", value: 20 },
+  { box: "3", bookNumber: "1111", name: "MERRY MONEY MATCH", value: 30 },
+  { box: "4", bookNumber: "1116", name: "100X THE WIN", value: 20 },
   { box: "5", bookNumber: "1028", name: "$300 MILLION", value: 20 },
-  { box: "6", bookNumber: "1048", name: "$1,000,000 HOLIDAY", value: 20 },
+  { box: "6", bookNumber: "1110", name: "$1,000,000 MERRY MULTIPLIER", value: 20 },
   { box: "7", bookNumber: "1023", name: "CASINO NIGHT", value: 10 },
-  { box: "8", bookNumber: "1083", name: "MONEY MONEY MONEY", value: 10 },
+  { box: "8", bookNumber: "1109", name: "HOLIDAY 50X THE MONEY", value: 10 },
   { box: "9", bookNumber: "1072", name: "SET FOR LIFE $10", value: 10 },
   { box: "10", bookNumber: "1118", name: "$500,000 CASHWORD", value: 10 },
   { box: "11", bookNumber: "1055", name: "50, 100, 500", value: 10 },
@@ -41,9 +43,9 @@ const AUTHORITATIVE_INVENTORY = [
   { box: "14", bookNumber: "1092", name: "BINGO X50", value: 10 },
   { box: "15", bookNumber: "1090", name: "INSTANT JACKPOT", value: 10 },
   { box: "16", bookNumber: "1125", name: "$1,000,000 BLACK TITANIUM", value: 10 },
-  { box: "17", bookNumber: "1089", name: "BONUS CASH WHEEL", value: 5 },
+  { box: "17", bookNumber: "1114", name: "WIZARD OF OZ", value: 5 },
   { box: "18", bookNumber: "1038", name: "BINGO 25X", value: 5 },
-  { box: "19", bookNumber: "1087", name: "25, 50, 250", value: 5 },
+  { box: "19", bookNumber: "1140", name: "25, 50, 250", value: 5 },
   { box: "20", bookNumber: "1097", name: "GOLD RUSH", value: 10 },
   { box: "21", bookNumber: "1096", name: "5 TIMES LUCKY", value: 5 },
   { box: "22", bookNumber: "1099", name: "LUCKY STREAK", value: 5 },
@@ -51,27 +53,27 @@ const AUTHORITATIVE_INVENTORY = [
   { box: "24", bookNumber: "1065", name: "JACKPOT PARTY", value: 5 },
   { box: "25", bookNumber: "1077", name: "ACES AND 8'S", value: 5 },
   { box: "26", bookNumber: "1082", name: "FUN 5'S", value: 5 },
-  { box: "27", bookNumber: "1071", name: "SET FOR LIFE $5", value: 5 },
+  { box: "27", bookNumber: "1108", name: "HOLIDAY LUCKY X10", value: 5 },
   { box: "28", bookNumber: "1086", name: "$5 CASHWORD", value: 5 },
-  { box: "29", bookNumber: "1036", name: "WHITE DIAMONDS", value: 10 },
-  { box: "30", bookNumber: "1057", name: "CASH XPLOSION CASHWORD", value: 2 },
-  { box: "31", bookNumber: "1035", name: "PLINKO", value: 5 },
+  { box: "29", bookNumber: "1101", name: "CASINO CASH", value: 10 },
+  { box: "30", bookNumber: "1054", name: "CASH XPLOSION CASHWORD", value: 2 },
+  { box: "31", bookNumber: "1107", name: "SWEET RICHES", value: 2 },
   { box: "32", bookNumber: "1080", name: "BINGO MULTIPLIER", value: 2 },
   { box: "33", bookNumber: "1095", name: "MAGIC 8 BALL", value: 2 },
   { box: "34", bookNumber: "1068", name: "CASH XPLOSION 10X", value: 2 },
-  { box: "35", bookNumber: "1034", name: "PINK DIAMONDS", value: 2 },
+  { box: "35", bookNumber: "1113", name: "2027 MULTI", value: 2 },
   { box: "36", bookNumber: "1100", name: "100 IN A FLASH", value: 2 },
-  { box: "37", bookNumber: "1069", name: "SET FOR LIFE", value: 1 },
+  { box: "37", bookNumber: "1112", name: "WIN 50'S", value: 1 },
   { box: "38", bookNumber: "1040", name: "5,20,100", value: 2 },
   { box: "39", bookNumber: "1064", name: "GNOMEBODY IS LUCKIER", value: 2 },
   { box: "40", bookNumber: "1070", name: "SET FOR LIFE $2", value: 2 },
   { box: "41", bookNumber: "1081", name: "TRIPLE 7'S", value: 2 },
   { box: "42", bookNumber: "1088", name: "SAPPHIRE BLUE 7", value: 1 },
-  { box: "43", bookNumber: "1094", name: "CRAZY CASH", value: 1 },
-  { box: "44", bookNumber: "1033", name: "WINNER WINNER CHICKEN", value: 1 },
-  { box: "45", bookNumber: "1052", name: "TRIPLE TRIPLER", value: 1 },
+  { box: "43", bookNumber: "1134", name: "CRAZY CASH", value: 1 },
+  { box: "44", bookNumber: "1106", name: "HOLIDAY CASH", value: 1 },
+  { box: "45", bookNumber: "1127", name: "TRIPLE TRIPLER", value: 1 },
   { box: "46", bookNumber: "1076", name: "ELECTRIC 8", value: 1 },
-  { box: "A", bookNumber: "1078", name: "CROSS MATCH BINGO", value: 10, ticketCount: 30 },
+  { box: "A", bookNumber: "1115", name: "$500,000 WINTER JACKPOT", value: 10, ticketCount: 30 },
 ];
 
 let inventory = AUTHORITATIVE_INVENTORY.map((game) => ({ ...game }));
@@ -568,8 +570,8 @@ function mergePersistedDailyLogs(snapshotLogs = {}, standaloneLogs = null) {
 function authoritativeInventoryRows() {
   return AUTHORITATIVE_INVENTORY.map((game) => ({
     ...game,
-    _inventoryUpdatedAt: "2026-10-09T23:05:16.000Z",
-    _inventorySyncVersion: 3,
+    _inventoryUpdatedAt: AUTHORITATIVE_INVENTORY_UPDATED_AT,
+    _inventorySyncVersion: INVENTORY_SYNC_VERSION,
   }));
 }
 
@@ -596,11 +598,15 @@ function ensureAuthoritativeInventoryBaseline(target) {
 
   const baselineRows = authoritativeInventoryRows();
   target.inventoryTimeline[AUTHORITATIVE_INVENTORY_DATE] = {
-    updatedAt: "2026-10-09T23:05:16.000Z",
+    updatedAt: AUTHORITATIVE_INVENTORY_UPDATED_AT,
     source: AUTHORITATIVE_INVENTORY_VERSION,
     inventory: cloneJson(baselineRows),
   };
-  target.inventory = baselineRows;
+  // The bundled baseline is only a recovery floor. Never let it replace a
+  // newer inventory row that was edited and saved after the baseline date.
+  target.inventory = legacyRows.length
+    ? mergeInventoryRows(baselineRows, legacyRows).inventory
+    : baselineRows;
   target.seedVersions[AUTHORITATIVE_INVENTORY_VERSION] = true;
   return true;
 }
@@ -1601,18 +1607,20 @@ function mergeInventoryRows(localRows = [], cloudRows = []) {
     }
     if (!localGame) return cloudGame;
 
+    const localTs = inventoryRowUpdatedAt(localGame);
+    const cloudTs = inventoryRowUpdatedAt(cloudGame);
+    // The most recently edited row is authoritative. A migration version may
+    // break a true timestamp tie, but must never outrank a later real edit.
+    if (localTs !== cloudTs) {
+      if (localTs > cloudTs) localNewer = true;
+      return localTs > cloudTs ? localGame : cloudGame;
+    }
+
     const localVersion = inventoryRowSyncVersion(localGame);
     const cloudVersion = inventoryRowSyncVersion(cloudGame);
     if (localVersion !== cloudVersion) {
       if (localVersion > cloudVersion) localNewer = true;
       return localVersion > cloudVersion ? localGame : cloudGame;
-    }
-
-    const localTs = inventoryRowUpdatedAt(localGame);
-    const cloudTs = inventoryRowUpdatedAt(cloudGame);
-    if (localTs > cloudTs) {
-      localNewer = true;
-      return localGame;
     }
     // Cloud wins ties. This is important for a new device whose bundled
     // defaults have no timestamp and must never replace established cloud data.
@@ -2414,17 +2422,17 @@ function calculateRunningTickets(game, mode = "month") {
 }
 
 function calculateInstantSales(date = state.businessDate) {
-  return inventoryForDate(date).reduce((sum, game) => sum + calculateGameSales(game, date), 0);
+  return inventory.reduce((sum, game) => sum + calculateGameSales(game, date), 0);
 }
 
 function calculateManualInstantSales(date = state.businessDate) {
-  return inventoryForDate(date).reduce((sum, game) => {
+  return inventory.reduce((sum, game) => {
     return sum + normalizeNumber(getEntry(game, date).manualInstantSold);
   }, 0);
 }
 
 function calculateTicketsTotal(date = state.businessDate) {
-  return inventoryForDate(date).reduce((sum, game) => sum + calculateTicketsSold(game, date), 0);
+  return inventory.reduce((sum, game) => sum + calculateTicketsSold(game, date), 0);
 }
 
 function calculateLotterySales() {
@@ -2458,7 +2466,7 @@ function shouldShowGameInReconcile(game, date = state.businessDate) {
 }
 
 function reconcileGamesForDate(date = state.businessDate) {
-  return inventoryForDate(date)
+  return inventory
     .filter((game) => shouldShowGameInReconcile(game, date))
     .slice()
     .sort((a, b) => String(a.bookNumber || "").localeCompare(String(b.bookNumber || ""), undefined, { numeric: true }));
@@ -3206,7 +3214,10 @@ function renderGames() {
   if (manualSalesHeaderEl) manualSalesHeaderEl.innerHTML = `Manual sold $<br><span id="colHeaderManualTs" class="col-ts">${fmtTs(latestManualTs)}</span>`;
   if (trailingHeaderEl) trailingHeaderEl.textContent = reconcileVisible ? "Variance" : "Month tickets";
 
-  const displayGames = reconcileVisible ? reconcileGamesForDate(state.businessDate) : inventoryForDate(state.businessDate);
+  // Daily number entry must mirror the same live master inventory used by the
+  // printable count sheet. Historical snapshots remain available to reconcile
+  // old scans, but they must not roll the visible box/game list backward.
+  const displayGames = reconcileVisible ? reconcileGamesForDate(state.businessDate) : inventory;
   displayGames.forEach((game, rowIndex) => {
     if (gameSearchQuery) {
       const q = gameSearchQuery.toLowerCase();
@@ -3527,7 +3538,7 @@ function updateInventoryField(id, field, value, previousOverride = null) {
     markInventoryBookChangedForToday(game, previousSnapshot);
   }
   game._inventoryUpdatedAt = new Date().toISOString();
-  game._inventorySyncVersion = 3;
+  game._inventorySyncVersion = INVENTORY_SYNC_VERSION;
   recordInventorySnapshotForDate(state.businessDate);
   persistState();
 }
@@ -3632,7 +3643,7 @@ function reorderInventory(fromId, toId) {
   const _rts = new Date().toISOString();
   inventory.forEach((g) => {
     g._inventoryUpdatedAt = _rts;
-    g._inventorySyncVersion = 3;
+    g._inventorySyncVersion = INVENTORY_SYNC_VERSION;
   });
   recordInventorySnapshotForDate(state.businessDate);
   persistState();
@@ -3991,7 +4002,7 @@ function getDisplayedManualValue(game, date = state.businessDate) {
 }
 
 function calculateDisplayedManualInstantSales(date = state.businessDate) {
-  return inventoryForDate(date).reduce((sum, game) => sum + normalizeNumber(getDisplayedManualValue(game, date)), 0);
+  return inventory.reduce((sum, game) => sum + normalizeNumber(getDisplayedManualValue(game, date)), 0);
 }
 
 function hasDisplayedManualValue(game, date = state.businessDate) {
@@ -4096,7 +4107,7 @@ function renderParsedSalesSummaryRows(parsed) {
 
 function buildInventoryGameNumberSet(date = state.businessDate) {
   const s = new Set();
-  inventoryForDate(date).forEach(g => { if (g.bookNumber) s.add(String(g.bookNumber).padStart(4,"0")); });
+  inventory.forEach(g => { if (g.bookNumber) s.add(String(g.bookNumber).padStart(4,"0")); });
   return s;
 }
 function fixTruncatedGameNumber(raw, date = state.businessDate) {
@@ -4146,7 +4157,7 @@ function normalizeManualInstantParsed(parsed = {}) {
 
 function manualInstantMatchedRows(parsed = scanDraft.parsed) {
   const normalized = normalizeManualInstantParsed(parsed || {});
-  const matchingInventory = inventoryForDate(normalized.reportDate || state.businessDate);
+  const matchingInventory = inventory;
   return normalized.totalsByGame
     .map((item) => {
       const raw = String(item.gameNumber || "").trim();
@@ -4166,7 +4177,7 @@ function manualInstantMatchedRows(parsed = scanDraft.parsed) {
 function findGameByParsedGameNumber(rawGameNumber) {
   const normalized = fixTruncatedGameNumber(rawGameNumber, state.businessDate);
   if (!normalized) return null;
-  return inventoryForDate(state.businessDate).find((game) => String(game.bookNumber || "").padStart(4, "0") === normalized) || null;
+  return inventory.find((game) => String(game.bookNumber || "").padStart(4, "0") === normalized) || null;
 }
 
 function parsedManualInstantTotal(parsed = scanDraft.parsed) {
@@ -5728,7 +5739,7 @@ function saveDay() {
 function allEndingCountsEntered(date = state.businessDate) {
   if (isClosedDate(date)) return false;
   const entries = state.dailyLogs[date]?.entries || {};
-  return inventoryForDate(date).every((game) => {
+  return inventory.every((game) => {
     const entry = entries[gameId(game)];
     return entry && entry.todayEnding !== "" && entry.todayEnding !== undefined;
   });
@@ -5799,7 +5810,7 @@ function buildAuditPayload() {
   return {
     businessDate: state.businessDate,
     totals: buildTotals(),
-    games: inventoryForDate(state.businessDate).map((game) => ({
+    games: inventory.map((game) => ({
       box: game.box,
       bookNumber: game.bookNumber,
       name: game.name,
