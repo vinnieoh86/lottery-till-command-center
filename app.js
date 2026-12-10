@@ -362,6 +362,7 @@ let draggedInventoryId = null;
 let activeView = "daily";
 let reconcileVisible = false;
 let scanDraft = { type: "", files: [], parsed: null, salesSummaryReviewValues: null, manualReviewValues: null };
+let scanParseInProgress = false;
 let cloudSaveTimer = null;
 let deferredCloudLoadDuringEditing = false;
 let secondaryReportRenderTimer = null;
@@ -4322,7 +4323,9 @@ function renderScanReview() {
         </div>
       `)
     .join("");
-  elements.scanReviewRows.innerHTML = [!userUploadOnly && scanDraft.parsed ? activeRows : files.length ? activeRows : "", !userUploadOnly ? savedRows : ""]
+  // The employee who uploaded a scan must be able to see the parsed review
+  // and submit it. Saved historical review cards remain manager-only.
+  elements.scanReviewRows.innerHTML = [scanDraft.parsed ? activeRows : files.length ? activeRows : "", !userUploadOnly ? savedRows : ""]
     .filter(Boolean)
     .join("");
   const activePhotos = files
@@ -4451,12 +4454,16 @@ function renderScanReview() {
   const parseButtonVisible = manualBatchWaiting || salesSummaryWaiting;
   elements.addScanPageButton.hidden = !manualBatchWaiting;
   elements.parseScanPagesButton.hidden = !parseButtonVisible;
-  elements.parseScanPagesButton.disabled = isClosed || !parseButtonVisible;
-  elements.parseScanPagesButton.textContent = salesSummaryWaiting ? "Parse sales summary" : "Parse pages";
+  elements.parseScanPagesButton.disabled = isClosed || !parseButtonVisible || scanParseInProgress;
+  elements.parseScanPagesButton.textContent = scanParseInProgress
+    ? "Parsing..."
+    : salesSummaryWaiting
+      ? "Parse sales summary"
+      : "Parse pages";
   elements.applyScanButton.hidden = true;
   elements.applyScanButton.disabled = true;
-  const showSalesSubmit = !userUploadOnly && scanDraft.type === "sales-summary" && scanDraft.parsed;
-  const showManualSubmit = !userUploadOnly && scanDraft.type === "manual-instant" && scanDraft.parsed;
+  const showSalesSubmit = scanDraft.type === "sales-summary" && scanDraft.parsed;
+  const showManualSubmit = scanDraft.type === "manual-instant" && scanDraft.parsed;
   if (elements.salesSummarySubmitButton) {
     elements.salesSummarySubmitButton.hidden = !showSalesSubmit;
     elements.salesSummarySubmitButton.disabled = isClosed || !showSalesSubmit;
@@ -4466,11 +4473,9 @@ function renderScanReview() {
     elements.manualReviewSubmitButton.disabled = isClosed || !showManualSubmit;
   }
   elements.scanParserStatus.textContent = scanDraft.parsed
-    ? userUploadOnly
-      ? "Upload complete. Manager review required."
-      : scanDraft.type === "sales-summary"
-        ? "Parsed values are loaded into Lottery Totals. Review there, then submit."
-        : "Parsed values are loaded into Manual Sold. Review red cells or RECONCILE, then submit."
+    ? scanDraft.type === "sales-summary"
+      ? "Parsed values are loaded into Lottery Totals. Review there, then submit."
+      : "Parsed values are loaded into Manual Sold. Review red cells or RECONCILE, then submit."
     : isClosed
       ? "Closed day locked. Scanning is disabled for Sundays."
       : salesSummaryWaiting
@@ -4576,22 +4581,25 @@ async function parseSalesSummaryScan() {
       const index = (records || []).findIndex((record) => record?.id === queued.record.id);
       if (index < 0) continue;
       const record = records[index];
+      let resultStatus = "";
       if (record.status === "pending-review" && record.parsed) {
         if (date !== state.businessDate) switchDate(date);
         loadPendingScanForReview(index);
-        elements.scanParserStatus.textContent = "Parsed values are loaded into Lottery Totals. Review, then submit.";
+        resultStatus = "Parsed values are loaded into Lottery Totals. Review, then submit.";
       } else if (record.status === "parse-error") {
-        elements.scanParserStatus.textContent = `Photo saved. Parser error: ${record.processingError || "Could not extract values"}`;
+        resultStatus = `Photo saved. Parser error: ${record.processingError || "Could not extract values"}`;
       }
       renderScanReview();
+      if (resultStatus) elements.scanParserStatus.textContent = resultStatus;
       return;
     }
   } catch (error) {
     console.error("Sales Summary queue/parse failed", error);
-    elements.scanParserStatus.textContent = queued?.record?.id
+    const errorStatus = queued?.record?.id
       ? `Photo saved. Parser error: ${error.message || "Could not extract values"}`
       : `Upload error: ${error.message || "Could not save photo"}`;
     renderScanReview();
+    elements.scanParserStatus.textContent = errorStatus;
   }
 }
 
@@ -4615,22 +4623,56 @@ async function parseManualInstantScan() {
       const index = (records || []).findIndex((record) => record?.id === queued.record.id);
       if (index < 0) continue;
       const record = records[index];
+      let resultStatus = "";
       if (record.status === "pending-review" && record.parsed) {
         if (date !== state.businessDate) switchDate(date);
         loadPendingScanForReview(index);
-        elements.scanParserStatus.textContent = "Parsed values are loaded into Manual Sold. Review, then submit.";
+        resultStatus = "Parsed values are loaded into Manual Sold. Review, then submit.";
       } else if (record.status === "parse-error") {
-        elements.scanParserStatus.textContent = `Photos saved. Parser error: ${record.processingError || "Could not extract values"}`;
+        resultStatus = `Photos saved. Parser error: ${record.processingError || "Could not extract values"}`;
       }
       renderScanReview();
+      if (resultStatus) elements.scanParserStatus.textContent = resultStatus;
       return;
     }
   } catch (error) {
     console.error("Manual instant queue/parse failed", error);
-    elements.scanParserStatus.textContent = queued?.record?.id
+    const errorStatus = queued?.record?.id
       ? `Photos saved. Parser error: ${error.message || "Could not extract values"}`
       : `Upload error: ${error.message || "Could not save photos"}`;
     renderScanReview();
+    elements.scanParserStatus.textContent = errorStatus;
+  }
+}
+
+async function parseCurrentScanDraft() {
+  if (scanParseInProgress) return;
+  if (!scanDraft.files?.length) {
+    elements.scanParserStatus.textContent = "Add a photo before parsing.";
+    return;
+  }
+
+  scanParseInProgress = true;
+  elements.parseScanPagesButton.disabled = true;
+  elements.parseScanPagesButton.textContent = "Parsing...";
+  elements.scanParserStatus.textContent = scanDraft.type === "sales-summary"
+    ? "Parsing sales summary..."
+    : `Parsing ${scanDraft.files.length} ticket page${scanDraft.files.length === 1 ? "" : "s"}...`;
+  try {
+    if (scanDraft.type === "sales-summary") {
+      await parseSalesSummaryScan();
+    } else if (scanDraft.type === "manual-instant") {
+      await parseManualInstantScan();
+    } else {
+      elements.scanParserStatus.textContent = "Choose a scan type and photo first.";
+    }
+  } finally {
+    const finalStatus = elements.scanParserStatus.textContent;
+    scanParseInProgress = false;
+    renderScanReview();
+    if (finalStatus && !finalStatus.startsWith("Parsing ")) {
+      elements.scanParserStatus.textContent = finalStatus;
+    }
   }
 }
 
@@ -5256,7 +5298,7 @@ async function handleScanFiles(type, fileList) {
   }
   renderScanReview();
   if (type === "sales-summary") {
-    parseSalesSummaryScan();
+    parseCurrentScanDraft();
     return;
   }
   if (type === "manual-instant") {
@@ -5272,7 +5314,7 @@ async function handleScanFiles(type, fileList) {
       elements.manualInstantScanInput.value = "";
       elements.manualInstantScanInput.click();
     } else {
-      parseManualInstantScan();
+      parseCurrentScanDraft();
     }
   }
 }
@@ -7267,11 +7309,7 @@ elements.addScanPageButton.addEventListener("click", () => {
   elements.manualInstantScanInput.click();
 });
 elements.parseScanPagesButton.addEventListener("click", () => {
-  if (scanDraft.type === "sales-summary") {
-    parseSalesSummaryScan();
-  } else {
-    parseManualInstantScan();
-  }
+  parseCurrentScanDraft();
 });
 elements.clearScanReviewButton.addEventListener("click", clearScanReview);
 elements.applyScanButton.addEventListener("click", () => {
