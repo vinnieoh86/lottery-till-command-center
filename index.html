@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;800;900&family=IBM+Plex+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css?v=20261010-inventory-controls-1" />
+    <link rel="stylesheet" href="styles.css?v=20261231-auto-scan-1" />
   </head>
   <body>
     <div class="shell">
@@ -221,7 +221,7 @@
         </section>
 
         <section class="review-submit-strip app-view" data-view="daily till">
-          <button id="manualReviewSubmitButton" class="review-submit-button" type="button" hidden>Submit manual review</button>
+          <button id="manualReviewSubmitButton" class="review-submit-button" type="button" hidden>Submit manual sold</button>
         </section>
 
         <section id="till" class="panel split-panel app-view" data-view="daily till">
@@ -243,18 +243,20 @@
               <div>
                 <p class="eyebrow">Phone scanner</p>
                 <h3>Scan lottery reports</h3>
-                <p>Take photos after cash count. Scans are compressed, tucked below, and reviewed before applying.</p>
+                <p>Take or choose report photos. Values fill automatically; correct highlighted cells and submit.</p>
               </div>
               <div class="scan-actions">
                 <button id="scanSalesSummaryButton" type="button">Scan daily sales summary</button>
                 <button id="scanManualInstantButton" class="ghost-button" type="button">Scan instant sold ticket history</button>
+                <button id="addScanPageButton" class="ghost-button" type="button" hidden>Add ticket page(s)</button>
               </div>
+              <p id="scanLiveStatus" role="status" aria-live="polite"></p>
               <input id="salesSummaryScanInput" type="file" accept="image/*,.jpg,.jpeg,.png,.webp,.heic,.heif" capture="environment" hidden />
               <input id="manualInstantScanInput" type="file" accept="image/*,.jpg,.jpeg,.png,.webp,.heic,.heif" capture="environment" multiple hidden />
               <div id="scanReviewPanel" class="scan-review-panel" hidden>
                 <button class="scan-review-toggle" type="button" data-toggle-target="scanReviewBody" aria-expanded="false">
                   <div>
-                    <p class="eyebrow">Review scans</p>
+                    <p class="eyebrow">Scan history &amp; photos</p>
                     <h3 id="scanReviewTitle">No scan loaded</h3>
                   </div>
                   <span class="toggle-label">Show</span>
@@ -266,13 +268,12 @@
                     <div id="scanPhotoPreview" class="scan-photo-preview"></div>
                   </details>
                   <div class="scan-review-actions">
-                    <button id="addScanPageButton" class="ghost-button" type="button" hidden>Add page</button>
                     <button id="parseScanPagesButton" type="button" hidden>Parse pages</button>
                     <button id="applyScanButton" type="button" disabled>Submit reviewed scan</button>
-                    <span id="scanParserStatus">Parser not connected yet. Photos are ready for OCR wiring.</span>
+                    <span id="scanParserStatus">Choose a photo to fill the entry fields.</span>
                   </div>
                   <div class="scan-review-footer">
-                    <button id="clearScanReviewButton" class="ghost-button" type="button">Clear all Reviews</button>
+                    <button id="clearScanReviewButton" class="ghost-button" type="button">Dismiss pending scans</button>
                   </div>
                 </div>
               </div>
@@ -335,7 +336,7 @@
               Total lottery sales = gross - cancels - online cashes - instant cashes - cashless total - misprint w/out cancel - adjustments + office payout + instant sales.
             </p>
             <div class="review-submit-strip">
-              <button id="salesSummarySubmitButton" class="review-submit-button" type="button" hidden>Submit sales summary review</button>
+              <button id="salesSummarySubmitButton" class="review-submit-button" type="button" hidden>Submit lottery totals</button>
             </div>
             </div>
           </div>
@@ -732,8 +733,7 @@
               <li>
                 <span>Store Manager Sign in</span>
                 <div class="tutorial-credentials">
-                  <div><strong>User ID:</strong> (0)- 47855</div>
-                  <div><strong>PW:</strong> 2896</div>
+                  <div>Sign in with the manager credentials assigned to your store. Ask your manager if needed.</div>
                 </div>
               </li>
               <li>Financial Report</li>
@@ -802,7 +802,7 @@
           <span class="cell-audit manual-chip"></span>
           <span class="manual-dollar-wrap">
             <span class="manual-dollar-sign">$</span>
-            <input data-field="manualInstantSold" class="manual-instant-input" type="number" min="0" step="0.01" inputmode="decimal" placeholder="" />
+            <input data-field="manualInstantSold" class="manual-instant-input" type="number" step="0.01" inputmode="decimal" placeholder="" />
           </span>
         </td>
         <td data-output="runningTickets">0</td>
@@ -812,6 +812,6 @@
 
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
-  <script src="app.js?v=20261210-scan-controls-1"></script>
+  <script src="app.js?v=20261231-auto-scan-1"></script>
   </body>
 </html>
