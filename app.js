@@ -361,8 +361,15 @@ let inventoryEditMode = false;
 let draggedInventoryId = null;
 let activeView = "daily";
 let reconcileVisible = false;
-let scanDraft = { type: "", files: [], parsed: null, salesSummaryReviewValues: null, manualReviewValues: null };
+let scanDraft = { type: "", files: [], parsed: null };
 let scanParseInProgress = false;
+let scanUploadInProgress = false;
+let scanUploadDate = "";
+let scanOperationMessage = "";
+let historicalSaveInProgress = false;
+const liveScanDrafts = new Map();
+const scanTypes = ["sales-summary", "manual-instant"];
+const summaryKeys = salesSummaryFields.filter(([key]) => key !== "reportDate").map(([key]) => key);
 let cloudSaveTimer = null;
 let deferredCloudLoadDuringEditing = false;
 let secondaryReportRenderTimer = null;
@@ -721,7 +728,7 @@ function scanRecordMergeKey(record = {}) {
 }
 
 function scanRecordFreshness(record = {}) {
-  return record.reviewedAt || record.processedAt || record.savedAt || "";
+  return [record.reviewedAt, record.draftUpdatedAt, record.processedAt, record.processingStartedAt, record.savedAt].filter(Boolean).sort().pop() || "";
 }
 
 function mergeScanRecords(localRecords = {}, cloudRecords = {}) {
@@ -1452,10 +1459,8 @@ function isGameEntryFieldActive() {
 
 function isEditableFieldActive() {
   const active = document.activeElement;
-  return Boolean(
-    active &&
-    active.matches("input:not([disabled]):not([readonly]), select:not([disabled]), textarea:not([disabled])")
-  );
+  return Boolean(historicalSaveInProgress || !elements.appConfirmModal?.hidden ||
+    (active && active.matches("input:not([disabled]):not([readonly]), select:not([disabled]), textarea:not([disabled])")));
 }
 
 function renderSecondaryReportsWhenIdle() {
@@ -1474,6 +1479,11 @@ function renderSecondaryReportsWhenIdle() {
 function resumeCloudAfterEditing() {
   window.setTimeout(() => {
     if (isEditableFieldActive()) return;
+    if (pendingScanRenderDate === state.businessDate) {
+      pendingScanRenderDate = "";
+      primePendingScanDraftForAdmin();
+      renderGames(); renderTillInputs(); renderTotals(); renderScanReview();
+    }
     renderSecondaryReportsWhenIdle();
     if (!supabaseClient || !deferredCloudLoadDuringEditing) return;
     deferredCloudLoadDuringEditing = false;
@@ -1524,6 +1534,7 @@ async function saveCloudState() {
     return;
   }
   mergeLatestCloudCashCounts(latestRows?.[0]?.state);
+  state.scanRecords = mergeScanRecords(state.scanRecords || {}, latestRows?.[0]?.state?.scanRecords || {});
   mergeLatestCloudInventory(latestRows?.[0]?.state);
   mergeLatestCloudInventoryTimeline(latestRows?.[0]?.state);
   // Preserve employee PINs added on another device during a cloud save.
@@ -2038,53 +2049,86 @@ function upsertProcessedScanRecord(recordDate, recordId, targetDate, updater) {
   state.scanRecords[targetDate].push(updater({ ...locatedRecord }));
 }
 
+
 async function processQueuedScanRecord(date, record) {
   if (!record?.id || activeProcessingScanIds.has(record.id)) return;
-  const urls = processingPhotoUrlsForRecord(record);
+  const urls=processingPhotoUrlsForRecord(record);
   if (!urls.length) return;
+  const targetDate=record.selectedBusinessDate || date;
   activeProcessingScanIds.add(record.id);
   try {
-    if (record.type === "sales-summary") {
-      await invokeBackgroundParser("parse-sales-summary", {
-        storeKey: CLOUD_STORE_KEY,
-        recordId: record.id,
-        recordDate: date,
-        selectedBusinessDate: record.selectedBusinessDate || date,
-        imageUrl: urls[0],
+    const payload={storeKey:CLOUD_STORE_KEY,recordId:record.id,recordDate:date,selectedBusinessDate:targetDate,preserveSelectedDate:true,
+      ...(record.type==="sales-summary" ? {imageUrl:urls[0]} : {imageUrls:urls})};
+    const response=await invokeBackgroundParser(record.type==="sales-summary" ? "parse-sales-summary" : "parse-manual-instant",payload);
+    const parsed=unwrapScanParserPayload(response);
+    const usable=record.type==="sales-summary" ? hasUsableSalesSummaryParse(parsed) : hasUsableManualInstantParse(parsed);
+    if (!usable) throw new Error("The parser returned no usable amounts. Retry with a clear image.");
+    upsertProcessedScanRecord(date,record.id,targetDate,existing=>({
+      ...existing,status:"pending-review",parsed,parsedReportDate:normalizeParsedReportDate(parsed.reportDate),
+      processedAt:new Date().toISOString(),processingError:""
+    }));
+    const completed=(state.scanRecords[targetDate] || []).find(r=>r.id===record.id);
+    const problem=scanDateProblem(completed,targetDate);
+    if (!problem) {
+      // A replacement only replaces the previous draft of the SAME report on the SAME date.
+      const now=new Date().toISOString();
+      (state.scanRecords[targetDate] || []).forEach(r=>{
+        if(r.id!==record.id && r.type===record.type && r.status==="pending-review" && String(r.savedAt || "")<=String(record.savedAt || "") && !scanDateProblem(r,targetDate)) {
+          r.status="superseded"; r.processedAt=now;
+        }
       });
-      await loadCloudState({ quietIfUnchanged: false });
-      return;
     }
-
-    if (record.type === "manual-instant") {
-      await invokeBackgroundParser("parse-manual-instant", {
-        storeKey: CLOUD_STORE_KEY,
-        recordId: record.id,
-        recordDate: date,
-        selectedBusinessDate: record.selectedBusinessDate || date,
-        imageUrls: urls,
-      });
-      await loadCloudState({ quietIfUnchanged: false });
+    persistState();
+    if (state.businessDate===targetDate) scanOperationMessage=problem || `${scanTypeLabel(record.type)} filled for ${targetDate}. Correct highlighted cells, then submit.`;
+    if(state.businessDate===targetDate && accessRole && !problem && ["daily","till"].includes(activeView)) {
+      const editing=document.activeElement?.matches?.("input:not([type=file]),select,textarea") || historicalSaveInProgress || !elements.appConfirmModal.hidden;
+      // Never steal focus or rebuild an input while the cashier is typing.
+      if(!editing) {
+        gameSearchQuery="";
+        const search=document.querySelector("#gameSearchInput"); if(search) search.value="";
+        reconcileVisible=false;
+        setActiveView("daily",false);
+        primePendingScanDraftForAdmin();
+        renderGames(); renderTillInputs(); renderTotals();
+        if (!scanUploadInProgress && !scanParseInProgress) focusFirstScanCorrection(record.type,targetDate);
+        else pendingScanFocus = {type:record.type,date:targetDate};
+      } else {
+        deferredCloudLoadDuringEditing=true;
+        pendingScanRenderDate=targetDate;
+      }
     }
-  } catch (error) {
-    console.error("Queued scan processing failed", error);
+  } catch(error) {
+    console.error("Queued scan processing failed",error);
     try {
-      upsertProcessedScanRecord(date, record.id, date, (existingRecord) => ({
-        ...existingRecord,
-        status: "parse-error",
-        processingError: error.message || "Could not parse queued scan",
-        processedAt: new Date().toISOString(),
-      }));
+      upsertProcessedScanRecord(date,record.id,targetDate,existing=>({...existing,status:"parse-error",processingError:error.message || "Could not parse queued scan",processedAt:new Date().toISOString()}));
       persistState();
-      await saveCloudState();
-      renderScanReview();
-      renderCalendar();
-    } catch (innerError) {
-      console.error("Queued scan error state save failed", innerError);
-    }
+    } catch(innerError) { console.error("Could not save scan error",innerError); }
+    if(state.businessDate===targetDate) scanOperationMessage=`Photo saved. Parser error: ${error.message || "Could not extract values"}`;
   } finally {
     activeProcessingScanIds.delete(record.id);
+    renderCalendar(); renderScanReview();
   }
+}
+
+let pendingScanRenderDate="";
+let pendingScanFocus=null;
+function focusFirstScanCorrection(type,date) {
+  if(date!==state.businessDate || !canUseScanDraft(date) || !["daily","till"].includes(activeView) || historicalSaveInProgress || !elements.appConfirmModal.hidden) return;
+  for(const panelId of [type==="sales-summary" ? "lottery-totals-body" : "daily-entry-body"]) {
+    const body=document.getElementById(panelId);
+    if(body) body.hidden=false;
+    const toggle=document.querySelector(`[data-toggle-target="${panelId}"]`);
+    toggle?.setAttribute("aria-expanded","true");
+    const label=toggle?.querySelector(".toggle-label"); if(label) label.textContent="Minimize";
+  }
+  const first=document.querySelector(type==="sales-summary" ? '[data-enter-group="lottery-totals"]' : '#gameRows [data-field="manualInstantSold"]');
+  if(first && focusCorrection(first,{includeCurrent:true})) return;
+  // If everything is valid, leave the user on the actual submit control,
+  // not in an unrelated section.
+  const button=type==="sales-summary" ? elements.salesSummarySubmitButton : elements.manualReviewSubmitButton;
+  button.hidden=false;
+  button.focus({preventScroll:true});
+  button.scrollIntoView({block:"nearest",behavior:"auto"});
 }
 
 function maybeResumeProcessingScans() {
@@ -2092,49 +2136,21 @@ function maybeResumeProcessingScans() {
   Object.entries(state.scanRecords || {}).forEach(([date, records]) => {
     (records || []).forEach((record) => {
       if (!record || record.status !== "processing" || !record.id || activeProcessingScanIds.has(record.id)) return;
+      const age=Date.now()-Date.parse(record.processingStartedAt || record.savedAt || "");
+      if(record.processingDeviceId && record.processingDeviceId!==DEVICE_ID && age<180000) return;
+      if (scanUploadInProgress || scanParseInProgress) return;
       processQueuedScanRecord(date, record);
     });
   });
 }
 
+
 async function handleIncomingCloudChange(payload) {
   const payloadSaveTs = payload?.new?.state?._ownSaveTimestamp;
-  const isOwnEcho = payloadSaveTs && payloadSaveTs === state._ownSaveTimestamp;
-  // Never apply cloud changes while any entry field is focused. Rebuilding the
-  // DOM mid-entry closes mobile keyboards and makes the active cell disappear.
-  if (isApplyingCloudState || isOwnEcho) return;
-  if (isEditableFieldActive()) {
-    deferredCloudLoadDuringEditing = true;
-    return;
-  }
-  const activeDate = state.businessDate || todayIso();
-  const previousScanCount = (state.scanRecords?.[activeDate] || []).length;
-  const previousLastSaved = state.lastSavedAt;
-  await loadCloudState({ quietIfUnchanged: true });
-  const newScanCount = (state.scanRecords?.[activeDate] || []).length;
-  const newPendingReview = (state.scanRecords?.[activeDate] || []).some(r => r.status === "pending-review");
-  if (newScanCount > previousScanCount && newPendingReview && isAdminRole()) {
-    showRealtimeBanner("New scan uploaded - needs your review!", true);
-    setActiveView("daily");
-    const scanPanel = document.querySelector("#scanReviewPanel");
-    if (scanPanel) {
-      scanPanel.hidden = false;
-      const scanBody = document.getElementById("scanReviewBody");
-      const toggleBtn = scanPanel.querySelector(".scan-review-toggle");
-      if (scanBody && scanBody.hidden) {
-        scanBody.hidden = false;
-        if (toggleBtn) {
-          toggleBtn.setAttribute("aria-expanded", "true");
-          const label = toggleBtn.querySelector(".toggle-label");
-          if (label) label.textContent = "Hide";
-        }
-      }
-    }
-    primePendingScanDraftForAdmin();
-    renderScanReview();
-  }
+  if(isApplyingCloudState || (payloadSaveTs && payloadSaveTs===state._ownSaveTimestamp)) return;
+  if(isEditableFieldActive()) { deferredCloudLoadDuringEditing=true; return; }
+  await loadCloudState({quietIfUnchanged:true});
 }
-
 
 function subscribeToRealtimeSync() {
   if (!supabaseClient || realtimeChannel) return;
@@ -2676,7 +2692,7 @@ function toggleEditDayMode() {
 }
 
 function shouldConfirmEndingEditChange() {
-  return isPreviousDateDraftMode() && isEndingEditMode();
+  return isEndingEditMode() || !isEndingCompleted();
 }
 
 function isTodayDate(date = state.businessDate) {
@@ -2763,7 +2779,7 @@ function showAppConfirm({ eyebrow = "Confirm", title, body, confirmText = "Yes",
   elements.appConfirmCancel.textContent = cancelText;
   elements.appConfirmCancel.hidden = !cancelText;
   elements.appConfirmModal.hidden = false;
-  window.setTimeout(() => elements.appConfirmOk.focus(), 20);
+  window.setTimeout(() => { if (!elements.appConfirmModal.hidden) elements.appConfirmOk.focus(); }, 20);
 
   return new Promise((resolve) => {
     const cleanup = () => {
@@ -2936,7 +2952,7 @@ function stampEntryFieldUpdate(entry, key, nextValue, timestamp = new Date().toI
 
 function savePreviousDateDraftChange() {
   const dayLog = getDayLog();
-  syncActiveDayDraft({ cashChanged: true });
+  syncActiveDayDraft();
   dayLog.totals = buildTotals();
   dayLog.savedAt = new Date().toISOString();
   state.dailyLogs[state.businessDate] = cloneJson(dayLog);
@@ -2963,26 +2979,82 @@ function shouldPromptForPreviousDateSave(previousValue, nextValue) {
   return previous !== "";
 }
 
-async function confirmPreviousDateFieldChange(field, previousValue, nextValue, renderRevert) {
-  if (!shouldPromptForPreviousDateSave(previousValue, nextValue)) return true;
 
-  const ok = await showAppConfirm({
-    eyebrow: "Previous date",
-    title: "Save this change?",
-    body: `${selectedDateLabel()} already has saved data. Save this entry change?`,
-    confirmText: "Save change",
-    cancelText: "Undo",
-  });
-
-  if (ok) {
-    savePreviousDateDraftChange();
-    return true;
+function entryNeedsCorrection(input) {
+  if (!input || input.disabled || input.readOnly || input.closest("[hidden], .view-hidden") || !input.getClientRects().length) return false;
+  if (input.dataset.field === "manualInstantSold") {
+    const game = inventory.find(g => gameId(g) === input.closest("tr")?.dataset.inventoryId);
+    return Boolean(game && (manualCellState(game) === "error" || liveScanDraft("manual-instant")?.attention[gameId(game)]));
   }
+  if (input.dataset.field === "todayEnding") {
+    const game = inventory.find(g => gameId(g) === input.closest("tr")?.dataset.inventoryId);
+    const n = readScanNumber(input.value);
+    return n === null || !Number.isInteger(n) || n < 0 || (game && n >= getTicketCount(game));
+  }
+  if (input.dataset.enterGroup === "lottery-totals") {
+    return Boolean(liveScanDraft("sales-summary")?.attention[input.id]) || readScanNumber(input.value) === null || !input.validity.valid;
+  }
+  return input.value === "" || !input.validity.valid;
+}
 
-  if (field) field.value = previousValue ?? "";
-  renderRevert?.();
-  elements.syncStatus.textContent = "Previous date change undone";
-  return false;
+function correctionInputs(input) {
+  if (input?.dataset.field) return Array.from(elements.gameRows.querySelectorAll(`[data-field="${input.dataset.field}"]`));
+  if (input?.dataset.enterGroup) return Array.from(document.querySelectorAll(`[data-enter-group="${input.dataset.enterGroup}"]`));
+  return [];
+}
+
+function entryFieldKey(input) {
+  if (input?.dataset.field) return `game:${input.closest("tr")?.dataset.inventoryId}:${input.dataset.field}`;
+  return input?.id || `${input?.dataset.enterGroup}:${input?.dataset.enterIndex}`;
+}
+
+function focusCorrection(input, { includeCurrent = false, wrap = true } = {}) {
+  const candidates = correctionInputs(input);
+  const index = candidates.findIndex(candidate => entryFieldKey(candidate) === entryFieldKey(input));
+  const start = Math.max(0, index + (includeCurrent ? 0 : 1));
+  const ordered = candidates.slice(start).concat(wrap ? candidates.slice(0, start) : []);
+  const target = ordered.find(entryNeedsCorrection);
+  if (!target) return false;
+  target.focus({ preventScroll: true });
+  try { target.select(); } catch { /* number input */ }
+  target.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "auto" });
+  return true;
+}
+
+async function confirmPreviousDateFieldChange(field, previousValue, nextValue, renderRevert, commitChange) {
+  if (!shouldPromptForPreviousDateSave(previousValue, nextValue)) return true;
+  if (historicalSaveInProgress) return false;
+  const date = state.businessDate;
+  const key = entryFieldKey(field);
+  historicalSaveInProgress = true;
+  try {
+    const ok = await showAppConfirm({
+      eyebrow: "Previous date",
+      title: "Save this change?",
+      body: `${selectedDateLabel(date)} already has saved data. Save this entry change?`,
+      confirmText: "Save change",
+      cancelText: "Undo",
+    });
+    if (state.businessDate !== date) return false;
+    if (ok) {
+      commitChange?.();
+      savePreviousDateDraftChange();
+      focusCorrection(field);
+      return true;
+    }
+    if (field) field.value = previousValue ?? "";
+    renderRevert?.();
+    persistState();
+    elements.syncStatus.textContent = "Previous date change undone";
+    const restored = correctionInputs(field).find(candidate => entryFieldKey(candidate) === key);
+    if (restored && !restored.disabled) {
+      restored.focus({ preventScroll: true });
+      try { restored.select(); } catch {}
+    }
+    return false;
+  } finally {
+    historicalSaveInProgress = false;
+  }
 }
 
 function markActiveDaySaved(statusText = "Autosaved") {
@@ -3114,12 +3186,15 @@ function renderCalendar() {
 }
 
 function switchDate(isoDate) {
+  if (historicalSaveInProgress) { elements.businessDate.value = state.businessDate; return; }
   if (!isoDate || isoDate === state.businessDate) {
     setDailyEntryDateLabel(state.businessDate);
     renderGames();
     renderMobileEntryBar();
     return;
   }
+  document.activeElement?.blur?.();
+  if (historicalSaveInProgress) { elements.businessDate.value=state.businessDate; return; }
   if (previousDateDraft?.date === state.businessDate && isoDate !== state.businessDate) {
     resolvePreviousDateDraftBeforeLeaving();
     hydrateActiveDay();
@@ -3131,6 +3206,7 @@ function switchDate(isoDate) {
   if (previousDateDraft?.date !== isoDate) previousDateDraft = null;
   if (endingEditModeDate && endingEditModeDate !== isoDate) endingEditModeDate = "";
   state.businessDate = isoDate;
+  scanOperationMessage="";
   activeMobileGameIndex = 0;
   useManualForDiff = false;
   document.activeElement?.blur?.();
@@ -3145,11 +3221,7 @@ function switchDate(isoDate) {
   render();
   // Don't scroll on date change â€” user is already in the right place
   setActiveView(activeView, false);
-  window.setTimeout(() => {
-    setDailyEntryDateLabel(state.businessDate);
-    renderGames();
-    renderMobileEntryBar();
-  }, 0);
+  renderMobileEntryBar();
 }
 
 function selectedDateIsClosed() {
@@ -3308,22 +3380,22 @@ function renderGames() {
       manualChip.title = manualAt ? `Manual sold updated ${new Date(manualAt).toLocaleString()} by ${manualBy || "unknown"}` : "Manual sold not updated yet";
       manualChip.classList.toggle("edited-chip", Boolean(manualBy));
     }
-    const manualValue = normalizeNumber(entry.manualInstantSold);
-    const autoValue = calculateGameSales(game);
-    const hasManual = entry.manualInstantSold !== "" && entry.manualInstantSold !== undefined;
-    const manualMismatch = hasManual && Math.abs(manualValue - autoValue) > 0.009;
-    if (manualCell) {
-      manualCell.classList.toggle("manual-mismatch-cell", manualMismatch);
-      manualCell.classList.toggle("manual-match-cell", hasManual && !manualMismatch);
-    }
 
     row.querySelectorAll("[data-field]").forEach((field) => {
       field.disabled =
-        isLocked ||
+        (isLocked && !(field.dataset.field === "manualInstantSold" && isActiveManualReview())) ||
         (isAdminRole() && field.dataset.field === "todayEnding" && isEndingCompleted() && !isEndingEditMode()) ||
         (isUserRole() && field.dataset.field === "todayEnding" && isEndingCompleted()) ||
-        (isUserRole() && field.dataset.field !== "todayEnding") ||
+        (isUserRole() && field.dataset.field !== "todayEnding" && !isActiveManualReview()) ||
         (isUserRole() && !isTodayDate());
+      if (field.dataset.field === "todayEnding") {
+        field.classList.toggle("scan-needs-input", !field.disabled && entryNeedsCorrectionValue(field.value, game));
+      }
+      if (field.dataset.field === "manualInstantSold") {
+        const reason=liveScanDraft("manual-instant")?.attention[id];
+        field.classList.toggle("scan-needs-input", Boolean(reason));
+        field.title=reason || "";
+      }
       // Admin sees endings as soft-locked: not disabled (can still read/interact) but a warning fires on focus
       if (isAdminRole() && field.dataset.field === "todayEnding" && isEndingCompleted() && !isEndingEditMode()) {
         field.classList.add("ending-locked-field");
@@ -3362,15 +3434,19 @@ function renderGames() {
       });
       field.addEventListener("change", async () => {
         const previousValue = field.dataset.previousValue ?? "";
-        const shouldConfirmProtectedChange =
-          !isActiveManualReview() &&
-          (field.dataset.field === "manualInstantSold" || shouldConfirmEndingEditChange());
+        const isScanField = field.dataset.field === "manualInstantSold" && isActiveManualReview();
+        if (isScanField) {
+          acknowledgeScanValue("manual-instant", id, field.value);
+          field.classList.toggle("scan-needs-input",Boolean(liveScanDraft("manual-instant")?.attention[id]));
+          renderScanReview();
+          return;
+        }
+        const shouldConfirmProtectedChange = field.dataset.field === "manualInstantSold" || shouldConfirmEndingEditChange();
         if (shouldConfirmProtectedChange) {
-          const ok = await confirmPreviousDateFieldChange(field, previousValue, field.value, () => {
-            updateEntry(game, field.dataset.field, previousValue, row);
-            renderGames();
-            renderTotals();
-          });
+          const nextValue = field.value;
+          const ok = await confirmPreviousDateFieldChange(field, previousValue, nextValue, () => {
+            renderGames(); renderTotals();
+          }, () => updateEntry(game,field.dataset.field,nextValue,row,{confirmed:true}));
           if (!ok) return;
           field.dataset.previousValue = field.value;
         }
@@ -3596,7 +3672,7 @@ function remapCurrentInventoryData(target, boxMap, date = state.businessDate) {
     boxTransitions,
     inventory: existingSnapshot.inventory || cloneJson(inventory),
   };
-  scanDraft.manualReviewValues = remapBoxValues(scanDraft.manualReviewValues, boxMap);
+  liveScanDrafts.clear();
 }
 
 function normalizeInventorySlots(target) {
@@ -3622,7 +3698,7 @@ function remapInventoryDrafts(boxMap) {
   if (previousDateDraft?.dayLog) {
     previousDateDraft.dayLog.entries = remapBoxValues(previousDateDraft.dayLog.entries, boxMap);
   }
-  scanDraft.manualReviewValues = remapBoxValues(scanDraft.manualReviewValues, boxMap);
+  liveScanDrafts.clear();
 }
 
 function reorderInventory(fromId, toId) {
@@ -3670,6 +3746,7 @@ function renderCashRows() {
         renderTotals();
         return;
       }
+      if (shouldPromptForPreviousDateSave(input.dataset.previousValue,event.target.value)) return;
       state.cashCounts[item.label] = normalizeNumber(event.target.value);
       syncActiveDayDraft({ cashChanged: true });
       persistIfLiveDate();
@@ -3677,10 +3754,12 @@ function renderCashRows() {
     });
     input.addEventListener("change", async () => {
       const previousValue = input.dataset.previousValue ?? "";
-      const ok = await confirmPreviousDateFieldChange(input, previousValue, input.value, () => {
-        state.cashCounts[item.label] = normalizeNumber(previousValue);
-        syncActiveDayDraft({ cashChanged: true });
-        renderCashRows();
+      const nextValue=input.value;
+      const ok = await confirmPreviousDateFieldChange(input, previousValue, nextValue, () => {
+        renderCashRows(); renderTotals();
+      }, () => {
+        state.cashCounts[item.label]=normalizeNumber(nextValue);
+        syncActiveDayDraft({cashChanged:true});
         renderTotals();
       });
       if (ok) input.dataset.previousValue = input.value;
@@ -3690,61 +3769,56 @@ function renderCashRows() {
   });
 }
 
+
 function renderTillInputs() {
-  const displayedTill = getDisplayedTill();
-  const tillInputOrder = [
-    "grossSales",
-    "onlineCancels",
-    "onlineCashes",
-    "cashlessOnlineOnlySales",
-    "instantCashes",
-    "cashlessInstantSales",
-    "officePayout",
-    "misprintWithoutCancel",
-    "adjustments",
-  ];
-
-  tillInputOrder.forEach((key, index) => {
-    const input = document.querySelector(`#${key}`);
-    if (!input) return;
-    input.value = formatDecimalInput(displayedTill[key]);
-    input.disabled = selectedDateIsClosed() || isUserRole();
-    input.dataset.enterGroup = "lottery-totals";
-    input.dataset.enterIndex = String(index);
-    input.onfocus = () => {
-      input.dataset.previousValue = input.value;
-    };
-    input.oninput = (event) => {
-      if (isActiveSalesSummaryReview()) {
-        scanDraft.salesSummaryReviewValues = {
-          ...(scanDraft.salesSummaryReviewValues || buildSalesSummaryReviewValues(scanDraft.parsed)),
-          [key]: key === "reportDate" ? event.target.value : normalizeNumber(event.target.value),
-        };
-      } else {
-        state.till[key] = normalizeNumber(event.target.value);
-        state.till = normalizeTill(state.till);
-        syncActiveDayDraft();
-        persistIfLiveDate();
+  const displayedTill=getDisplayedTill();
+  const draft=liveScanDraft("sales-summary");
+  summaryKeys.forEach((key,index)=>{
+    const input=document.getElementById(key); if(!input) return;
+    const value=displayedTill[key];
+    input.value=readScanNumber(value)===null ? "" : formatDecimalInput(value);
+    input.disabled=selectedDateIsClosed() || (isUserRole() && !isActiveSalesSummaryReview());
+    input.dataset.enterGroup="lottery-totals"; input.dataset.enterIndex=String(index);
+    input.classList.toggle("scan-needs-input",Boolean(draft?.attention[key]));
+    input.title=draft?.attention[key] || "";
+    input.onfocus=()=>{ input.dataset.previousValue=input.value; };
+    input.oninput=()=>{
+      if(isActiveSalesSummaryReview()) {
+        draft.values[key]=readScanNumber(input.value) ?? "";
+      } else if(!shouldPromptForPreviousDateSave(input.dataset.previousValue,input.value)) {
+        state.till[key]=normalizeNumber(input.value);
+        getDayLog().tillFieldUpdatedAt={...(getDayLog().tillFieldUpdatedAt || {}),[key]:new Date().toISOString()};
+        syncActiveDayDraft(); persistIfLiveDate();
       }
-      renderCashlessTotalInput();
-      renderTotals();
+      renderCashlessTotalInput(); renderTotals();
     };
-    input.onchange = () => {
-      input.value = formatDecimalInput(input.value);
-      if (isActiveSalesSummaryReview()) {
-        scanDraft.salesSummaryReviewValues = {
-          ...(scanDraft.salesSummaryReviewValues || buildSalesSummaryReviewValues(scanDraft.parsed)),
-          [key]: normalizeNumber(input.value),
-        };
+    input.onchange=async()=>{
+      const value=readScanNumber(input.value);
+      const previous=input.dataset.previousValue ?? "";
+      if(isActiveSalesSummaryReview()) {
+        acknowledgeScanValue("sales-summary",key,input.value);
+        input.classList.toggle("scan-needs-input",Boolean(draft.attention[key]));
+        input.title=draft.attention[key] || "";
+        renderScanReview();
+      } else if(shouldPromptForPreviousDateSave(previous,input.value)) {
+        const ok=await confirmPreviousDateFieldChange(input,previous,input.value,()=>{
+          renderCashlessTotalInput(); renderTotals();
+        }, ()=>{
+          state.till[key]=value ?? 0;
+          syncActiveDayDraft();
+          getDayLog().tillFieldUpdatedAt={...(getDayLog().tillFieldUpdatedAt || {}),[key]:new Date().toISOString()};
+          renderCashlessTotalInput(); renderTotals();
+        });
+        if(!ok) return;
       }
-      input.dataset.previousValue = input.value;
+      if(value!==null) input.value=formatDecimalInput(value);
+      input.dataset.previousValue=input.value;
+      renderCashlessTotalInput(); renderTotals();
     };
-    input.onkeydown = handleGroupedEnterKeydown;
+    input.onkeydown=handleGroupedEnterKeydown;
   });
-
-  const cashlessTotal = document.querySelector("#cashlessOnlineSales");
-  cashlessTotal.value = formatDecimalInput(normalizeTill(displayedTill).cashlessOnlineSales);
-  cashlessTotal.disabled = true;
+  renderCashlessTotalInput();
+  document.querySelector("#cashlessOnlineSales").disabled=true;
 }
 
 function renderCashlessTotalInput() {
@@ -3912,144 +3986,205 @@ function buildParserChecklist(type) {
   ];
 }
 
+
+const scanSummaryAliases = {
+  grossSales: ["grossSales","gross_sales","onlineGrossSales"],
+  onlineCancels: ["onlineCancels","online_cancels","cancels"],
+  onlineCashes: ["onlineCashes","online_cashes","cashes"],
+  cashlessOnlineOnlySales: ["cashlessOnlineOnlySales","cashless_online_only_sales","cashlessOnlineSales"],
+  instantCashes: ["instantCashes","instant_cashes"],
+  cashlessInstantSales: ["cashlessInstantSales","cashless_instant_sales"],
+  officePayout: ["officePayout","office_payout"],
+  misprintWithoutCancel: ["misprintWithoutCancel","misprint_without_cancel","misprints"],
+  adjustments: ["adjustments","adjustment"],
+};
+
+function readScanNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string" || !value.trim()) return null;
+  let raw = value.trim().replace(/[−–—]/g, "-");
+  if (/^\(.*\)$/.test(raw)) raw = "-" + raw.slice(1, -1);
+  raw = raw.replace(/[,$\s]/g, "");
+  if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseScanNumber(value) { return readScanNumber(value) ?? 0; }
+
 function normalizeParsedSalesSummary(parsed = {}) {
-  const value = (...keys) => {
-    const key = keys.find((candidate) => parsed[candidate] !== undefined && parsed[candidate] !== null && parsed[candidate] !== "");
-    return parseScanNumber(key ? parsed[key] : 0);
-  };
-  const normalizedDate = normalizeParsedReportDate(parsed.reportDate);
-  return {
-    reportDate: normalizedDate,
-    grossSales: value("grossSales", "gross_sales", "onlineGrossSales"),
-    onlineCancels: value("onlineCancels", "online_cancels", "cancels"),
-    onlineCashes: value("onlineCashes", "online_cashes", "cashes"),
-    cashlessOnlineOnlySales: value("cashlessOnlineOnlySales", "cashless_online_only_sales", "cashlessOnlineSales"),
-    instantCashes: value("instantCashes", "instant_cashes"),
-    cashlessInstantSales: value("cashlessInstantSales", "cashless_instant_sales"),
-    officePayout: value("officePayout", "office_payout"),
-    misprintWithoutCancel: value("misprintWithoutCancel", "misprint_without_cancel", "misprints"),
-    adjustments: value("adjustments", "adjustment"),
-    confidence: parsed.confidence || "unknown",
-    warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
-  };
-}
-
-function parseScanNumber(value) {
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
-  let raw = String(value ?? "").trim();
-  if (!raw) return 0;
-  const negative = /^\(.*\)$/.test(raw) || /^[−–—-]/.test(raw);
-  raw = raw.replace(/[,$%\s()]/g, "").replace(/[−–—]/g, "-").replace(/[^0-9.+-]/g, "");
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return 0;
-  return negative && parsed > 0 ? -parsed : parsed;
-}
-
-function isActiveSalesSummaryReview(date = state.businessDate) {
-  if (scanDraft.type !== "sales-summary" || !scanDraft.parsed) return false;
-  const parsed = normalizeParsedSalesSummary(scanDraft.parsed);
-  return (parsed.reportDate || state.businessDate) === date;
-}
-
-function isActiveManualReview(date = state.businessDate) {
-  if (scanDraft.type !== "manual-instant" || !scanDraft.parsed) return false;
-  const parsed = normalizeManualInstantParsed(scanDraft.parsed);
-  return (parsed.reportDate || state.businessDate) === date;
-}
-
-function buildSalesSummaryReviewValues(parsed = scanDraft.parsed) {
-  const normalized = normalizeParsedSalesSummary(parsed);
-  return {
-    reportDate: normalized.reportDate || state.businessDate,
-    grossSales: normalized.grossSales,
-    onlineCancels: normalized.onlineCancels,
-    onlineCashes: normalized.onlineCashes,
-    cashlessOnlineOnlySales: normalized.cashlessOnlineOnlySales,
-    instantCashes: normalized.instantCashes,
-    cashlessInstantSales: normalized.cashlessInstantSales,
-    officePayout: normalized.officePayout,
-    misprintWithoutCancel: normalized.misprintWithoutCancel,
-    adjustments: normalized.adjustments,
-  };
-}
-
-function buildManualReviewValues(parsed = scanDraft.parsed) {
-  const reviewValues = {};
-  manualInstantMatchedRows(parsed).forEach(({ game, amount }) => {
-    if (!game) return;
-    reviewValues[gameId(game)] = formatDecimalInput(amount);
-  });
-  return reviewValues;
-}
-
-function getDisplayedTill() {
-  if (!isActiveSalesSummaryReview()) {
-    return normalizeTill(state.till);
+  parsed = parsed || {};
+  const warnings = Array.isArray(parsed.warnings) ? parsed.warnings.map(String) : [];
+  // Earlier deployed OCR returned zero for unreadable values. If it warns of a
+  // missing/unclear value, treat zero as uncertain unless the newer parser
+  // has supplied explicit field-level information.
+  const legacyUnclear = !parsed.fieldConfidence && warnings.some(w => /missing|unreadable|unclear|not (?:read|visible|present|found)|could not|unable|illegible|guess|uncertain|not detected/i.test(w));
+  const normalized = { reportDate: normalizeParsedReportDate(parsed.reportDate), confidence: parsed.confidence || "unknown", warnings, fieldConfidence: parsed.fieldConfidence || {} };
+  for (const key of summaryKeys) {
+    const rawKey = scanSummaryAliases[key].find(alias => Object.hasOwn(parsed, alias));
+    const n = readScanNumber(rawKey ? parsed[rawKey] : null);
+    normalized[key] = n === null || (legacyUnclear && n === 0) ? null : n;
   }
-  return normalizeTill({
-    ...state.till,
-    ...(scanDraft.salesSummaryReviewValues || buildSalesSummaryReviewValues(scanDraft.parsed)),
-  });
+  return normalized;
 }
 
-function getDisplayedManualValue(game, date = state.businessDate) {
-  if (isActiveManualReview(date)) {
-    const previewValues = scanDraft.manualReviewValues || {};
-    if (Object.prototype.hasOwnProperty.call(previewValues, gameId(game))) {
-      return previewValues[gameId(game)];
+function liveScanDraft(type, date = state.businessDate) {
+  return liveScanDrafts.get(`${date}:${type}`) || null;
+}
+function canUseScanDraft(date = state.businessDate) {
+  return !isClosedDate(date) && (isAdminRole() || (isUserRole() && isTodayDate(date)));
+}
+function isActiveSalesSummaryReview(date = state.businessDate) { return Boolean(liveScanDraft("sales-summary", date) && canUseScanDraft(date)); }
+function isActiveManualReview(date = state.businessDate) { return Boolean(liveScanDraft("manual-instant", date) && canUseScanDraft(date)); }
+function entryNeedsCorrectionValue(value, game) {
+  const n = readScanNumber(value);
+  return n === null || !Number.isInteger(n) || n < 0 || n >= getTicketCount(game);
+}
+function scanRecordDate(record, fallback) {
+  return normalizeParsedReportDate(record.parsed?.reportDate || record.parsedReportDate) || fallback;
+}
+function scanDateProblem(record, date) {
+  const rawDate = record.parsed?.reportDate || record.parsedReportDate;
+  if(record.parsed?.reportDateVerified === false) return "Receipt date could not be verified. Reupload a clearer photo.";
+  const receiptDate = normalizeParsedReportDate(rawDate);
+  const warnings = Array.isArray(record.parsed?.warnings) ? record.parsed.warnings.map(String) : [];
+  if (receiptDate && receiptDate !== date) return `Receipt date ${receiptDate} does not match selected date ${date}. Nothing was filled. Open the correct date and upload again.`;
+  if (!receiptDate || warnings.some(w => /(?:date.*(?:not visible|unreadable|not found|could not|unclear|not read|missing|fallback|not legible)|(?:could not|unable|unreadable|missing|no visible).*date)/i.test(w))) {
+    return "Receipt date could not be verified. Check the printed report date and reupload a clearer photo.";
+  }
+  return "";
+}
+function latestPendingScan(type, date = state.businessDate) {
+  return (state.scanRecords?.[date] || []).filter(r => r?.type === type && r.status === "pending-review" && r.parsed && !scanDateProblem(r,date)).sort((a,b)=>String(b.savedAt || "").localeCompare(String(a.savedAt || "")))[0];
+}
+function matchingScanRecord(draft) {
+  return (state.scanRecords?.[draft.date] || []).find(r => scanRecordMergeKey(r) === draft.recordKey);
+}
+
+function buildLiveScanDraft(record, date) {
+  const values = {}, attention = {}, notes = [];
+  const draft = { type: record.type, date, recordKey: scanRecordMergeKey(record), values, attention, notes, parsed: record.parsed,
+    gameNumbers: Object.fromEntries(inventory.map(game=>[gameId(game),String(game.bookNumber || "")])) };
+  const parsed = record.parsed || {};
+  if (record.type === "sales-summary") {
+    const normalized = normalizeParsedSalesSummary(parsed);
+    const saved = state.dailyLogs?.[date];
+    const previouslySubmitted = (state.scanRecords?.[date] || []).some(r => r.type === record.type && r.status === "reviewed");
+    for (const key of summaryKeys) {
+      const existing = readScanNumber(saved?.till?.[key]);
+      const taken = existing !== null && (existing !== 0 || previouslySubmitted || saved?.tillFieldUpdatedAt?.[key] || (!isTodayDate(date) && saved?.savedAt));
+      const n = normalized[key];
+      const confidence = normalized.fieldConfidence[key];
+      if (n === null || (key !== "adjustments" && n < 0)) {
+        values[key] = taken ? existing : "";
+        attention[key] = "Missing or invalid receipt value";
+      } else if (taken && existing !== n) {
+        values[key] = existing;
+        attention[key] = `Saved amount kept. Receipt reads ${currency.format(n)}; verify and correct if needed.`;
+      } else {
+        values[key] = n;
+        if (confidence === "low" || confidence === "medium" || normalized.confidence === "low") attention[key] = "Check OCR amount against receipt";
+      }
+    }
+    notes.push(...normalized.warnings);
+  } else {
+    const normalized = normalizeManualInstantParsed(parsed);
+    const rows = manualInstantMatchedRows(normalized, date);
+    for (const {game, gameNumber, amount, confidence} of rows) {
+      if (!game || amount === null) {
+        notes.push(`Game ${gameNumber}: unreadable or not uniquely matched. Check the ticket-history photo.`);
+        if(game) attention[gameId(game)]="Unreadable amount";
+        continue;
+      }
+      const id = gameId(game);
+      const existing = readScanNumber(state.dailyLogs?.[date]?.entries?.[id]?.manualInstantSold);
+      if (existing !== null && existing !== amount) {
+        values[id] = existing;
+        attention[id] = `Saved amount kept. Receipt reads ${currency.format(amount)}; verify.`;
+      } else {
+        values[id] = amount;
+        if (confidence === "low" || confidence === "medium") attention[id] = "Check OCR amount against receipt";
+      }
+    }
+    notes.push(...normalized.warnings);
+    if (normalized.unmatchedLines.length) notes.push(`${normalized.unmatchedLines.length} unreadable/unmatched ticket lines; check the original photos.`);
+    if ((record.photos || []).some(photo => photo.uploadError)) notes.push("One or more ticket pages failed to upload. Scan the missing pages.");
+  }
+  // Preserve locally confirmed corrections on refresh and date changes.
+  if (record.reviewDraft?.values && record.reviewDraft?.attention) {
+    if (record.type==="sales-summary") {
+      Object.assign(values,record.reviewDraft.values);
+      for(const key of Object.keys(attention)) delete attention[key];
+      Object.assign(attention,record.reviewDraft.attention);
+    } else {
+      for(const [key,value] of Object.entries(record.reviewDraft.values)) {
+        if(record.reviewDraft.gameNumbers?.[key]!==draft.gameNumbers[key]) {
+          notes.push("Inventory changed since the previous correction; check the affected receipt row.");
+          continue;
+        }
+        values[key]=value;
+        if(record.reviewDraft.attention[key]) attention[key]=record.reviewDraft.attention[key];
+        else delete attention[key];
+      }
     }
   }
-  return getEntry(game, date).manualInstantSold;
+  return draft;
 }
-
+function primePendingScanDraftForAdmin() {
+  for (const type of scanTypes) {
+    const date = state.businessDate;
+    const key = `${date}:${type}`;
+    const record = canUseScanDraft(date) ? latestPendingScan(type,date) : null;
+    if (!record) { liveScanDrafts.delete(key); continue; }
+    const current = liveScanDrafts.get(key);
+    if (!current || current.recordKey !== scanRecordMergeKey(record)) {
+      liveScanDrafts.set(key, buildLiveScanDraft(record,date));
+    }
+  }
+  document.body.classList.toggle("live-summary-scan", isActiveSalesSummaryReview());
+  document.body.classList.toggle("live-manual-scan", isActiveManualReview());
+}
+function acknowledgeScanValue(type, key, value, save = true) {
+  const draft = liveScanDraft(type);
+  if (!draft || !canUseScanDraft()) return;
+  const n = readScanNumber(value);
+  draft.values[key] = n === null ? "" : n;
+  if (n !== null && (type !== "sales-summary" || key === "adjustments" || n >= 0)) delete draft.attention[key];
+  else draft.attention[key] = "Enter a valid amount";
+  if (!save) return;
+  const record = matchingScanRecord(draft);
+  if (record) {
+    record.reviewDraft = { values: {...draft.values}, attention: {...draft.attention}, gameNumbers:{...draft.gameNumbers} };
+    record.draftUpdatedAt = new Date().toISOString();
+    persistState();
+  }
+}
+function getDisplayedTill() {
+  return normalizeTill({ ...state.till, ...(isActiveSalesSummaryReview() ? liveScanDraft("sales-summary").values : {}) });
+}
+function getDisplayedManualValue(game, date = state.businessDate) {
+  const draft = isActiveManualReview(date) ? liveScanDraft("manual-instant",date) : null;
+  return draft && Object.hasOwn(draft.values, gameId(game)) ? draft.values[gameId(game)] : getEntry(game,date).manualInstantSold;
+}
 function calculateDisplayedManualInstantSales(date = state.businessDate) {
-  return inventory.reduce((sum, game) => sum + normalizeNumber(getDisplayedManualValue(game, date)), 0);
+  return inventory.reduce((sum,game) => sum + normalizeNumber(getDisplayedManualValue(game,date)),0);
 }
-
-function hasDisplayedManualValue(game, date = state.businessDate) {
-  const value = getDisplayedManualValue(game, date);
-  return value !== "" && value !== undefined && value !== null;
+function hasDisplayedManualValue(game,date = state.businessDate) {
+  return readScanNumber(getDisplayedManualValue(game,date)) !== null;
 }
-
-function manualCellState(game, date = state.businessDate) {
-  const autoSales = calculateGameSales(game, date);
-  const manualValue = normalizeNumber(getDisplayedManualValue(game, date));
-  const hasManual = hasDisplayedManualValue(game, date);
-  if (!hasManual && autoSales === 0) return "empty-ok";
-  if (!hasManual && autoSales > 0) return "error";
-  if (Math.abs(manualValue - autoSales) <= 0.009) return "match";
-  return "error";
+function manualCellState(game,date = state.businessDate) {
+  const autoSales = calculateGameSales(game,date);
+  const value = readScanNumber(getDisplayedManualValue(game,date));
+  if (liveScanDraft("manual-instant",date)?.attention[gameId(game)]) return "error";
+  if (value === null) return autoSales === 0 ? "empty-ok" : "error";
+  return Math.abs(value-autoSales) <= 0.009 ? "match" : "error";
 }
-
 function currentParsedManualInstantFromReview() {
-  const normalized = normalizeManualInstantParsed(scanDraft.parsed || {});
-  const reviewValues = { ...(scanDraft.manualReviewValues || {}) };
-
-  // Pull edits from the review panel too. Previously only live Manual Sold cells
-  // were trusted, so edits made inside the parsed review rows could disappear.
-  elements.scanReviewRows?.querySelectorAll("[data-manual-game]").forEach((input) => {
-    const game = findGameByParsedGameNumber(input.dataset.manualGame);
-    if (!game) return;
-    reviewValues[gameId(game)] = input.value === "" ? "" : formatDecimalInput(input.value);
-  });
-
-  const totalsByGame = inventory
-    .map((game) => {
-      const value = Object.prototype.hasOwnProperty.call(reviewValues, gameId(game))
-        ? reviewValues[gameId(game)]
-        : "";
-      if (value === "" || value === undefined || value === null) return null;
-      return {
-        gameNumber: String(game.bookNumber || "").padStart(4, "0"),
-        amount: normalizeNumber(value),
-      };
-    })
-    .filter(Boolean);
-  return normalizeManualInstantParsed({
-    ...normalized,
-    reportDate: normalized.reportDate || state.businessDate,
-    totalsByGame,
-  });
+  const draft = liveScanDraft("manual-instant");
+  return { ...(draft?.parsed || {}), reportDate: state.businessDate, totalsByGame: inventory.map(game => ({
+    gameNumber: String(game.bookNumber || "").padStart(4,"0"),
+    amount: readScanNumber(getDisplayedManualValue(game))
+  })).filter(row => row.amount !== null) };
 }
 
 function normalizeParsedReportDate(value) {
@@ -4058,7 +4193,9 @@ function normalizeParsedReportDate(value) {
 
   const isoMatch = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
   if (isoMatch) {
-    return `${isoMatch[1]}-${isoMatch[2].padStart(2, "0")}-${isoMatch[3].padStart(2, "0")}`;
+    const iso=`${isoMatch[1]}-${isoMatch[2].padStart(2,"0")}-${isoMatch[3].padStart(2,"0")}`;
+    const day=new Date(iso+"T12:00:00Z");
+    return Number.isNaN(day.getTime()) || day.toISOString().slice(0,10)!==iso ? "" : iso;
   }
 
   const slashMatch = raw.match(/^(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?$/);
@@ -4066,7 +4203,7 @@ function normalizeParsedReportDate(value) {
     const selected = new Date(`${state.businessDate}T12:00:00`);
     const yearPart = slashMatch[3] || String(selected.getFullYear());
     const year = yearPart.length === 2 ? `20${yearPart}` : yearPart;
-    return `${year}-${slashMatch[1].padStart(2, "0")}-${slashMatch[2].padStart(2, "0")}`;
+    return normalizeParsedReportDate(`${year}-${slashMatch[1].padStart(2,"0")}-${slashMatch[2].padStart(2,"0")}`);
   }
 
   const parsed = new Date(raw);
@@ -4080,409 +4217,121 @@ function normalizeParsedReportDate(value) {
   return "";
 }
 
-function renderParsedSalesSummaryRows(parsed) {
-  const mismatch =
-    parsed.reportDate && parsed.reportDate !== state.businessDate
-      ? `<div class="scan-warning">Receipt date ${parsed.reportDate} differs from selected app date ${state.businessDate}. Submit will switch to ${parsed.reportDate} and save there.</div>`
-      : "";
-  const rows = salesSummaryFields
-    .map(([key, label]) => {
-      const value = key === "reportDate" ? parsed[key] || "" : formatDecimalInput(parsed[key]);
-      const inputType = key === "reportDate" ? "text" : "number";
-      const inputMode = key === "reportDate" ? "text" : "decimal";
-      const step = key === "reportDate" ? "" : ` step="0.01"`;
-      return `
-        <label class="scan-review-row parsed editable">
-          <span>${label}</span>
-          <input data-scan-field="${key}" type="${inputType}" inputmode="${inputMode}"${step} value="${value}" placeholder="${key === "reportDate" ? "YYYY-MM-DD" : "0.00"}" />
-        </label>
-      `;
-    })
-    .join("");
-  const warnings = (parsed.warnings || [])
-    .map((warning) => `<div class="scan-warning">${warning}</div>`)
-    .join("");
-  return `${mismatch}${warnings}${rows}`;
-}
-
 
 function buildInventoryGameNumberSet(date = state.businessDate) {
-  const s = new Set();
-  inventory.forEach(g => { if (g.bookNumber) s.add(String(g.bookNumber).padStart(4,"0")); });
-  return s;
+  return new Set(inventoryForDate(date).map(game => String(game.bookNumber || "").padStart(4,"0")));
 }
 function fixTruncatedGameNumber(raw, date = state.businessDate) {
-  const digits = String(raw||"").replace(/\D/g,"").trim();
-  if (!digits) return null;
-  const inv = buildInventoryGameNumberSet(date);
-  const padded = digits.padStart(4,"0");
-  if (inv.has(padded)) return padded;
-  if (digits.length <= 2) {
-    const w10 = "10"+digits.padStart(2,"0"); if (inv.has(w10)) return w10;
-    const w07 = "07"+digits.padStart(2,"0"); if (inv.has(w07)) return w07;
-  }
-  if (digits.length === 3) {
-    const w1 = "1"+digits; if (inv.has(w1)) return w1;
-    const w0 = "0"+digits; if (inv.has(w0)) return w0;
-  }
-  return padded;
+  const code = String(raw ?? "").trim();
+  if (!/^\d{4}$/.test(code)) return null;
+  return code === "0000" ? null : code;
 }
 function normalizeManualInstantParsed(parsed = {}) {
-  const totalsMap = {};
-  const normalizedDate = normalizeParsedReportDate(parsed.reportDate || parsed.date || parsed.businessDate);
-  const sourceTotals = Array.isArray(parsed.totalsByGame) ? parsed.totalsByGame : [];
-  sourceTotals.forEach((item) => {
-    const gameNumber = fixTruncatedGameNumber(String(item.gameNumber ?? item.game_number ?? item.game ?? "").trim(), normalizedDate || state.businessDate);
-    if (!gameNumber || gameNumber === "0000") return;
-    totalsMap[gameNumber] = normalizeNumber(totalsMap[gameNumber]) + parseScanNumber(item.amount ?? item.total ?? item.sales);
+  parsed = parsed || {};
+  const groups = new Map();
+  const warnings = Array.isArray(parsed.warnings) ? parsed.warnings.map(String) : [];
+  const unmatchedLines = [...(Array.isArray(parsed.unmatchedLines) ? parsed.unmatchedLines : [])];
+  const sourceTotals = Array.isArray(parsed.totalsByGame) && parsed.totalsByGame.length ? parsed.totalsByGame : (Array.isArray(parsed.lines) ? parsed.lines.filter(line => !line.duplicate) : []);
+  for (const row of sourceTotals) {
+    const code = fixTruncatedGameNumber(row.gameNumber ?? row.game_number ?? row.game);
+    const amount = readScanNumber(row.amount ?? row.total ?? row.sales);
+    if (!code) { unmatchedLines.push(row); continue; }
+    if(amount===null) { unmatchedLines.push(row); groups.set(code,{gameNumber:code,amount:null,confidence:"low",incomplete:true}); continue; }
+    const group = groups.get(code) || {gameNumber:code, amount:0, confidence:"high"};
+    if(!group.incomplete) group.amount = group.amount === null ? amount : group.amount + amount;
+    if (row.confidence === "low" || row.confidence === "medium") group.confidence = "low";
+    groups.set(code,group);
+  }
+  return {reportDate:normalizeParsedReportDate(parsed.reportDate || parsed.date || parsed.businessDate), totalsByGame:[...groups.values()], lines:parsed.lines || [], warnings, unmatchedLines, duplicatesRemoved:parsed.duplicatesRemoved || []};
+}
+function manualInstantMatchedRows(parsed = {}, date = state.businessDate) {
+  const dated = isTodayDate(date) ? inventory : inventoryForDate(date);
+  return normalizeManualInstantParsed(parsed).totalsByGame.map(item => {
+    const matches = dated.filter(g => String(g.bookNumber || "").padStart(4,"0") === item.gameNumber);
+    const game = matches.length === 1 ? inventory.find(g => gameId(g) === gameId(matches[0]) && String(g.bookNumber || "").padStart(4,"0") === item.gameNumber) : null;
+    return {...item,game};
   });
-
-  if (!sourceTotals.length && Array.isArray(parsed.lines)) {
-    parsed.lines.forEach((line) => {
-      if (line.duplicate) return;
-      const gameNumber = fixTruncatedGameNumber(String(line.gameNumber ?? line.game_number ?? line.game ?? "").trim(), normalizedDate || state.businessDate);
-      if (!gameNumber || gameNumber === "0000") return;
-      totalsMap[gameNumber] = normalizeNumber(totalsMap[gameNumber]) + parseScanNumber(line.amount ?? line.total ?? line.sales);
-    });
-  }
-
-  return {
-    reportDate: normalizedDate,
-    lines: Array.isArray(parsed.lines) ? parsed.lines : [],
-    totalsByGame: Object.entries(totalsMap).map(([gameNumber, amount]) => ({ gameNumber, amount })),
-    duplicatesRemoved: Array.isArray(parsed.duplicatesRemoved) ? parsed.duplicatesRemoved : [],
-    unmatchedLines: Array.isArray(parsed.unmatchedLines) ? parsed.unmatchedLines : [],
-    warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
-  };
 }
-
-function manualInstantMatchedRows(parsed = scanDraft.parsed) {
-  const normalized = normalizeManualInstantParsed(parsed || {});
-  const matchingInventory = inventory;
-  return normalized.totalsByGame
-    .map((item) => {
-      const raw = String(item.gameNumber || "").trim();
-      const padded = raw.padStart(4, "0").slice(-4);
-      // Allocate only by the current game number. Known three-digit OCR
-      // truncations are repaired by normalizeManualInstantParsed first.
-      const game = matchingInventory.find((c) => String(c.bookNumber || "").padStart(4, "0") === padded);
-      return {
-        game,
-        gameNumber: padded,
-        amount: normalizeNumber(item.amount),
-      };
-    })
-    .sort((a, b) => String(a.gameNumber || "").localeCompare(String(b.gameNumber || ""), undefined, { numeric: true }));
+function findGameByParsedGameNumber(raw) {
+  const code = fixTruncatedGameNumber(raw);
+  const matches = inventory.filter(g => String(g.bookNumber || "").padStart(4,"0") === code);
+  return matches.length === 1 ? matches[0] : null;
 }
-
-function findGameByParsedGameNumber(rawGameNumber) {
-  const normalized = fixTruncatedGameNumber(rawGameNumber, state.businessDate);
-  if (!normalized) return null;
-  return inventory.find((game) => String(game.bookNumber || "").padStart(4, "0") === normalized) || null;
+function parsedManualInstantTotal(parsed = {}) {
+  return manualInstantMatchedRows(parsed).reduce((sum,row) => sum + (row.game ? row.amount : 0),0);
 }
-
-function parsedManualInstantTotal(parsed = scanDraft.parsed) {
-  return manualInstantMatchedRows(parsed).reduce((sum, row) => sum + normalizeNumber(row.amount), 0);
+function escapeScanText(value) {
+  return String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
 }
-
-function renderParsedManualInstantRows(parsed) {
-  const normalized = normalizeManualInstantParsed(parsed);
-  const rows = manualInstantMatchedRows(normalized);
-  const targetDate = normalized.reportDate || state.businessDate;
-  const autoTotal = calculateInstantSales(targetDate);
-  const parsedTotal = rows.reduce((sum, row) => sum + row.amount, 0);
-  const mismatch = parsedTotal - autoTotal;
-  const warningRows = [
-    targetDate !== state.businessDate
-      ? `<div class="scan-warning">Ticket history date ${targetDate} differs from selected app date ${state.businessDate}. Submit/apply will save to ${targetDate}.</div>`
-      : "",
-    ...normalized.warnings.map((warning) => `<div class="scan-warning">${warning}</div>`),
-    ...normalized.unmatchedLines.map((line) => `<div class="scan-warning">Unmatched line page ${line.page || "?"}: ${line.rawText || ""} ${currency.format(normalizeNumber(line.amount))}</div>`),
-  ].filter(Boolean).join("");
-
-  const matchedRows = rows
-    .map(({ game, gameNumber, amount }) => {
-      const autoSales = game ? calculateGameSales(game, targetDate) : 0;
-      const isMismatch = game && Math.abs(normalizeNumber(amount) - autoSales) >= 0.01;
-      return `
-        <label class="scan-review-row parsed editable manual-review-row${isMismatch ? " scan-row-mismatch" : " scan-row-match"}">
-          <span>${gameNumber} ${game?.name || "Unmatched game #"}</span>
-          <input data-manual-game="${gameNumber}" type="number" inputmode="decimal" step="0.01" value="${formatDecimalInput(amount)}" />
-          <strong>${game ? `Auto ${currency.format(autoSales)}` : "Needs assignment"}</strong>
-        </label>
-      `;
-    })
-    .join("");
-
-  return `
-    <label class="scan-review-row parsed editable">
-      <span>Ticket history date</span>
-      <input data-scan-field="reportDate" type="text" inputmode="text" value="${targetDate}" placeholder="YYYY-MM-DD" />
-    </label>
-    <div class="scan-review-row parsed">
-      <span>Manual instant parsed total</span>
-      <strong data-manual-review-total>${currency.format(parsedTotal)} vs auto ${currency.format(autoTotal)} (${mismatch >= 0 ? "+" : ""}${currency.format(mismatch)})</strong>
-    </div>
-    ${
-      normalized.duplicatesRemoved.length
-        ? `<div class="scan-review-row"><span>Duplicates removed</span><strong>${normalized.duplicatesRemoved.length} overlap line${normalized.duplicatesRemoved.length === 1 ? "" : "s"}</strong></div>`
-        : ""
-    }
-    ${warningRows}
-    ${matchedRows || `<div class="scan-warning">No matched game numbers found. Try clearer photos or review manually.</div>`}
-  `;
-}
-
 function renderActiveScanReviewSummary() {
-  if (!scanDraft.parsed) return "";
-  if (scanDraft.type === "sales-summary") {
-    const parsed = normalizeParsedSalesSummary(scanDraft.parsed);
-    const targetDate = parsed.reportDate || state.businessDate;
-    return `
-      <div class="scan-review-row parsed">
-        <span>Sales Summary parsed</span>
-        <strong>Values are loaded into the live Lottery Totals for ${targetDate}. Review/edit the cells there, then use Submit in Step 3.</strong>
-      </div>
-      ${(parsed.warnings || []).map((warning) => `<div class="scan-warning">${warning}</div>`).join("")}
-    `;
-  }
-
-  const parsed = normalizeManualInstantParsed(scanDraft.parsed);
-  const targetDate = parsed.reportDate || state.businessDate;
-  const reviewParsed = currentParsedManualInstantFromReview();
-  const parsedTotal = parsedManualInstantTotal(reviewParsed);
-  const autoTotal = calculateInstantSales(targetDate);
-  const difference = parsedTotal - autoTotal;
-  return `
-    <div class="scan-review-row parsed">
-      <span>Manual ticket history parsed</span>
-      <strong>Values are loaded into the live Manual Sold cells for ${targetDate}. Parsed ${currency.format(parsedTotal)} vs auto ${currency.format(autoTotal)} (${difference >= 0 ? "+" : ""}${currency.format(difference)}). Use RECONCILE for game # review, then submit below.</strong>
-    </div>
-    ${(parsed.warnings || []).map((warning) => `<div class="scan-warning">${warning}</div>`).join("")}
-  `;
+  return scanTypes.map(type => {
+    const draft = liveScanDraft(type);
+    if (!draft || !canUseScanDraft()) return "";
+    const issues = Object.keys(draft.attention).length;
+    return `<div class="scan-review-row parsed"><span>${scanTypeLabel(type)}</span><strong>Auto-filled into ${type === "sales-summary" ? "Lottery totals" : "Manual sold"}. ${issues ? `${issues} amount(s) to verify.` : "Correct highlighted cells, then submit."}</strong></div>${draft.notes.map(note => `<div class="scan-warning">${escapeScanText(note)}</div>`).join("")}`;
+  }).join("");
 }
+
 
 function renderScanReview() {
   primePendingScanDraftForAdmin();
+  const date = state.businessDate;
+  const records = isUserRole() && !isTodayDate(date) ? [] : (state.scanRecords?.[date] || []);
   const files = scanDraft.files || [];
-  const savedRecords = state.scanRecords?.[state.businessDate] || [];
-  const isClosed = selectedDateIsClosed();
-  elements.scanSalesSummaryButton.disabled = isClosed;
-  elements.scanManualInstantButton.disabled = isClosed;
-  const userUploadOnly = isUserRole();
-  const hasContent = files.length || savedRecords.length;
-  // Show the panel container when there's content, but never auto-expand the body
-  elements.scanReviewPanel.hidden = !hasContent;
-  // Update the toggle button label to reflect content count
-  const toggleBtn = elements.scanReviewPanel.querySelector(".scan-review-toggle");
-  const scanBody = document.getElementById("scanReviewBody");
-  const isExpanded = toggleBtn ? toggleBtn.getAttribute("aria-expanded") === "true" : false;
-  elements.scanReviewTitle.textContent = files.length
-    ? `${scanTypeLabel(scanDraft.type)} - ${files.length} photo${files.length === 1 ? "" : "s"} ready`
-    : savedRecords.length
-      ? `${savedRecords.length} saved scan${savedRecords.length === 1 ? "" : "s"} for ${state.businessDate}`
-      : "No scan loaded";
-
-  const activeRows = scanDraft.parsed
-    ? renderActiveScanReviewSummary()
-    : buildParserChecklist(scanDraft.type)
-        .map((item) => `<div class="scan-review-row"><span>Check</span><strong>${item}</strong></div>`)
-        .join("");
-  // Parser diagnostics: keep one actionable failed card per scan type.
-  // Older saved photos stay available below; retry reuses this same saved record.
-  const newestParseErrorIndexByType = {};
-  savedRecords.forEach((record, index) => {
-    if (record?.status === "parse-error") newestParseErrorIndexByType[record.type] = index;
-  });
-  const savedRows = savedRecords
-    .map((record, index) => ({ record, index }))
-    .filter(({ record, index }) => record?.status !== "parse-error" || newestParseErrorIndexByType[record.type] === index)
-    .reverse()
-    .map(({ record, index }) => `
-        <div class="scan-review-row parsed">
-          <span>${scanTypeLabel(record.type)} saved ${new Date(record.savedAt).toLocaleString()}</span>
-          <strong>${
-            record.status === "processing"
-              ? `${record.parsedReportDate || record.selectedBusinessDate || state.businessDate} - PROCESSING`
-              : record.status === "parse-error"
-                ? `${record.parsedReportDate || record.selectedBusinessDate || state.businessDate} - PARSE ERROR`
-                : `${record.parsedReportDate || state.businessDate}${record.status === "pending-review" ? " - NEEDS REVIEW" : ""}`
-          }</strong>
-          ${
-            record.status === "parse-error"
-              ? `<div class="scan-parse-error-detail"><strong>Parser error:</strong> ${String(record.processingError || "No parser error details were returned.").replace(/[&<>"\']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\'": "&#39;" }[char]))}</div>
-                 <button class="ghost-button review-scan-button" type="button" data-retry-scan-index="${index}">Retry parse</button>
-                 <button class="ghost-button view-parse-error-photos-btn" type="button" data-parse-error-index="${index}">Download photos PDF</button>`
-              : ""
-          }
-          ${
-            isAdminRole() && record.status === "pending-review"
-              ? `<button class="ghost-button review-scan-button" type="button" data-review-scan-index="${index}">Review scan</button>`
-              : ""
-          }
-        </div>
-      `)
-    .join("");
-  // The employee who uploaded a scan must be able to see the parsed review
-  // and submit it. Saved historical review cards remain manager-only.
-  elements.scanReviewRows.innerHTML = [scanDraft.parsed ? activeRows : files.length ? activeRows : "", !userUploadOnly ? savedRows : ""]
-    .filter(Boolean)
-    .join("");
-  const activePhotos = files
-    .map(
-      (file, index) => `
-        <figure>
-          <a href="${file.url}" target="_blank" rel="noopener">
-            <img src="${file.url}" alt="${scanTypeLabel(scanDraft.type)} scan ${index + 1}" />
-          </a>
-          <figcaption>${formatBytes(file.originalSize)} -> ${formatBytes(file.size)}</figcaption>
-          <a class="scan-photo-link" href="${file.url}" download="${file.name}">Download</a>
-        </figure>
-      `,
-    )
-    .join("");
-  const savedPhotos = savedRecords
-    .slice()
-    .reverse()
-    .map((record, index) => {
-      const photos = record.photos?.length ? record.photos : record.photo ? [record.photo] : [];
-      return photos.length
-        ? photos
-            .map((photo, photoIndex) => {
-              const photoSource = photo?.url || photo?.dataUrl || "";
-              return photoSource
-                ? `
-          <figure>
-            <a href="${photoSource}" target="_blank" rel="noopener">
-              <img src="${photoSource}" alt="Saved ${scanTypeLabel(record.type)} scan ${index + 1}.${photoIndex + 1}" />
-            </a>
-            <figcaption>Saved ${new Date(record.savedAt).toLocaleString()}</figcaption>
-            <a class="scan-photo-link" href="${photoSource}" download="${photo?.name || "scan.jpg"}">Download</a>
-          </figure>
-        `
-                : `
-          <figure class="scan-photo-missing">
-            <div>Photo unavailable</div>
-            <figcaption>${photo?.uploadError || `Saved ${new Date(record.savedAt).toLocaleString()}`}</figcaption>
-          </figure>
-        `;
-            })
-            .join("")
-        : `
-          <figure class="scan-photo-missing">
-            <div>Photo unavailable</div>
-            <figcaption>Saved ${new Date(record.savedAt).toLocaleString()}</figcaption>
-          </figure>
-        `;
-    })
-    .join("");
-  elements.scanPhotoPreview.innerHTML = [activePhotos, savedPhotos].filter(Boolean).join("");
-
-  // Download all saved scan photos as one PDF.
-  const allSavedPhotoUrls = savedRecords.flatMap((record) => {
-    const photos = record.photos?.length ? record.photos : record.photo ? [record.photo] : [];
-    return photos.map((photo) => ({ url: photo?.url || photo?.dataUrl || "", name: photo?.name || "scan.jpg", savedAt: record.savedAt, type: record.type })).filter((p) => p.url);
-  });
-  if (allSavedPhotoUrls.length) {
-    const pdfBtn = document.createElement("button");
-    pdfBtn.type = "button";
-    pdfBtn.className = "ghost-button scan-pdf-all-button";
-    pdfBtn.textContent = `Download ${allSavedPhotoUrls.length} photo${allSavedPhotoUrls.length === 1 ? "" : "s"} as PDF`;
-    pdfBtn.addEventListener("click", () => openScanPhotosPdf(allSavedPhotoUrls));
-    elements.scanPhotoPreview.appendChild(pdfBtn);
+  const busy = scanUploadInProgress || scanParseInProgress;
+  const allow = canUseScanDraft(date);
+  elements.scanSalesSummaryButton.disabled = !allow || busy;
+  elements.scanManualInstantButton.disabled = !allow || busy;
+  elements.scanReviewPanel.hidden = !(records.length || files.length || busy || scanOperationMessage);
+  elements.scanReviewTitle.textContent = busy ? "Processing report photos…" : records.length ? `${records.length} saved scan${records.length === 1 ? "" : "s"} · ${date}` : "Scan reports";
+  const active = renderActiveScanReviewSummary();
+  const history = records.slice().reverse().map(record => {
+    const dateProblem = record.status === "pending-review" ? scanDateProblem(record,date) : "";
+    const status = record.status === "processing" ? "Processing…" : record.status === "parse-error" ? "Parser error" : record.status === "reviewed" ? "Submitted" : record.status === "superseded" ? "Replaced by newer scan" : dateProblem ? "Date needs verification" : "Auto-filled – submit on entry screen";
+    const idx = records.indexOf(record);
+    return `<div class="scan-review-row"><span>${scanTypeLabel(record.type)} · ${escapeScanText(new Date(record.savedAt).toLocaleString())}</span><strong>${status}</strong>${dateProblem ? `<div class="scan-warning">${escapeScanText(dateProblem)}</div>` : ""}${record.status === "parse-error" ? `<div class="scan-warning">${escapeScanText(record.processingError || "No readable values returned.")}</div>${allow ? `<button type="button" class="ghost-button" data-retry-scan-index="${idx}">Retry scan</button>` : ""}` : ""}</div>`;
+  }).join("");
+  elements.scanReviewRows.innerHTML = active + history;
+  const savedPhotos = records.flatMap(record => (record.photos?.length ? record.photos : record.photo ? [record.photo] : []).map(photo => ({...photo,type:record.type,savedAt:record.savedAt}))).filter(photo => photo.url || photo.dataUrl);
+  elements.scanPhotoPreview.innerHTML = [...files,...savedPhotos].map(photo => {
+    const url = escapeScanText(photo.url || photo.dataUrl || "");
+    return url ? `<figure><a href="${url}" target="_blank" rel="noopener"><img src="${url}" alt="Saved lottery report" /></a><a class="scan-photo-link" href="${url}" download="${escapeScanText(photo.name || "scan.jpg")}">Download</a></figure>` : "";
+  }).join("");
+  if (savedPhotos.length) {
+    const btn = document.createElement("button");
+    btn.type="button"; btn.className="ghost-button scan-pdf-all-button";
+    btn.textContent=`Download ${savedPhotos.length} photo(s) as PDF`;
+    btn.onclick=()=>openScanPhotosPdf(savedPhotos.map(photo=>({...photo,url:photo.url || photo.dataUrl})));
+    elements.scanPhotoPreview.appendChild(btn);
   }
-
-  elements.scanReviewRows.querySelectorAll("[data-parse-error-index]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const record = savedRecords[Number(button.dataset.parseErrorIndex)];
-      if (!record) return;
-      const photos = record.photos?.length ? record.photos : record.photo ? [record.photo] : [];
-      const photoList = photos
-        .map((photo) => ({ url: photo?.url || photo?.dataUrl || "", name: photo?.name || "scan.jpg", savedAt: record.savedAt, type: record.type }))
-        .filter((p) => p.url);
-      if (!photoList.length) {
-        alert("No accessible photos found for this record.");
-        return;
-      }
-      openScanPhotosPdf(photoList);
-    });
+  elements.scanReviewRows.querySelectorAll("[data-retry-scan-index]").forEach(button=>button.onclick=async()=>{
+    if (scanParseInProgress || scanUploadInProgress || !canUseScanDraft(date)) return;
+    const record=records[Number(button.dataset.retryScanIndex)];
+    if (!record || !processingPhotoUrlsForRecord(record).length) return;
+    record.status="processing"; record.processingStartedAt=new Date().toISOString(); record.processingError="";
+    scanParseInProgress=true; scanUploadDate=date; scanOperationMessage="Retrying scan…"; renderScanReview();
+    try { await processQueuedScanRecord(date,record); } finally {
+      scanParseInProgress=false; scanUploadDate=""; renderScanReview();
+      if(pendingScanFocus) { const target=pendingScanFocus; pendingScanFocus=null; focusFirstScanCorrection(target.type,target.date); }
+    }
   });
-  elements.scanReviewRows.querySelectorAll("[data-retry-scan-index]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const recordIndex = Number(button.dataset.retryScanIndex);
-      const record = savedRecords[recordIndex];
-      if (!record) return;
-      record.status = "processing";
-      record.processingError = "";
-      record.processingStartedAt = new Date().toISOString();
-      persistState();
-      renderScanReview();
-      await processQueuedScanRecord(state.businessDate, record);
-      for (const [date, records] of Object.entries(state.scanRecords || {})) {
-        const pendingIndex = (records || []).findIndex((item) => item?.id === record.id && item.status === "pending-review");
-        if (pendingIndex < 0) continue;
-        if (date !== state.businessDate) switchDate(date);
-        loadPendingScanForReview(pendingIndex);
-        break;
-      }
-    });
-  });
-  elements.scanReviewRows.querySelectorAll("[data-review-scan-index]").forEach((button) => {
-    button.addEventListener("click", () => loadPendingScanForReview(Number(button.dataset.reviewScanIndex)));
-  });
-  elements.scanReviewRows.querySelectorAll("[data-manual-game]").forEach((input) => {
-    input.addEventListener("input", () => {
-      const game = findGameByParsedGameNumber(input.dataset.manualGame);
-      if (!game) return;
-      scanDraft.manualReviewValues = {
-        ...(scanDraft.manualReviewValues || buildManualReviewValues(scanDraft.parsed)),
-        [gameId(game)]: input.value === "" ? "" : formatDecimalInput(input.value),
-      };
-      renderGames();
-      renderTotals();
-      const total = parsedManualInstantTotal(currentParsedManualInstantFromReview());
-      const target = normalizeManualInstantParsed(scanDraft.parsed || {}).reportDate || state.businessDate;
-      const auto = calculateInstantSales(target);
-      const totalNode = elements.scanReviewRows.querySelector("[data-manual-review-total]");
-      if (totalNode) totalNode.textContent = `${currency.format(total)} vs auto ${currency.format(auto)} (${total - auto >= 0 ? "+" : ""}${currency.format(total - auto)})`;
-    });
-  });
-
-  const manualBatchWaiting = scanDraft.type === "manual-instant" && files.length && !scanDraft.parsed;
-  // Also allow re-parsing sales summary if files are loaded but not yet parsed
-  const salesSummaryWaiting = scanDraft.type === "sales-summary" && files.length && !scanDraft.parsed;
-  const parseButtonVisible = manualBatchWaiting || salesSummaryWaiting;
-  elements.addScanPageButton.hidden = !manualBatchWaiting;
-  elements.parseScanPagesButton.hidden = !parseButtonVisible;
-  elements.parseScanPagesButton.disabled = isClosed || !parseButtonVisible || scanParseInProgress;
-  elements.parseScanPagesButton.textContent = scanParseInProgress
-    ? "Parsing..."
-    : salesSummaryWaiting
-      ? "Parse sales summary"
-      : "Parse pages";
+  elements.addScanPageButton.hidden = !allow || busy || !isActiveManualReview();
+  elements.addScanPageButton.textContent = "Add ticket page(s)";
+  elements.parseScanPagesButton.hidden = true;
   elements.applyScanButton.hidden = true;
   elements.applyScanButton.disabled = true;
-  const showSalesSubmit = scanDraft.type === "sales-summary" && scanDraft.parsed;
-  const showManualSubmit = scanDraft.type === "manual-instant" && scanDraft.parsed;
-  if (elements.salesSummarySubmitButton) {
-    elements.salesSummarySubmitButton.hidden = !showSalesSubmit;
-    elements.salesSummarySubmitButton.disabled = isClosed || !showSalesSubmit;
+  elements.clearScanReviewButton.hidden = !isAdminRole() || busy;
+  for (const [type,button] of [["sales-summary",elements.salesSummarySubmitButton],["manual-instant",elements.manualReviewSubmitButton]]) {
+    const draft=liveScanDraft(type);
+    button.hidden=!draft || !allow;
+    button.disabled=!draft || !allow || busy;
   }
-  if (elements.manualReviewSubmitButton) {
-    elements.manualReviewSubmitButton.hidden = !showManualSubmit;
-    elements.manualReviewSubmitButton.disabled = isClosed || !showManualSubmit;
-  }
-  elements.scanParserStatus.textContent = scanDraft.parsed
-    ? scanDraft.type === "sales-summary"
-      ? "Parsed values are loaded into Lottery Totals. Review there, then submit."
-      : "Parsed values are loaded into Manual Sold. Review red cells or RECONCILE, then submit."
-    : isClosed
-      ? "Closed day locked. Scanning is disabled for Sundays."
-      : salesSummaryWaiting
-        ? "Photo ready. Tap \"Parse sales summary\" to extract totals."
-        : manualBatchWaiting
-          ? `Added ${files.length} ticket page${files.length === 1 ? "" : "s"}. Add every page first, then tap Parse pages.`
-          : "Photos are compressed and ready to parse.";
+  const latestError=records.slice().reverse().find(r => r.status==="parse-error" || (r.status==="pending-review" && scanDateProblem(r,date)));
+  const message = busy ? (scanUploadDate===date ? scanOperationMessage || "Processing… Please wait." : "Processing another date…")
+    : scanOperationMessage || (latestError ? (latestError.processingError || scanDateProblem(latestError,date)) : active ? "Report values are ready. Correct highlighted cells, then submit." : "Choose a report photo to automatically fill its entry fields.");
+  elements.scanParserStatus.textContent=message;
+  const status=document.querySelector("#scanLiveStatus");
+  if(status) status.textContent=message;
 }
 
 function openPrintableScanPhotos(photoList) {
@@ -4562,307 +4411,9 @@ async function openScanPhotosPdf(photoList) {
   }
 }
 
-async function parseSalesSummaryScan() {
-  const firstFile = scanDraft.files?.[0];
-  if (!firstFile) return;
-
-  if (!supabaseClient) {
-    elements.scanParserStatus.textContent = "Supabase is not connected, so parsing cannot run yet.";
-    return;
-  }
-
-  elements.applyScanButton.disabled = true;
-  let queued = null;
-  try {
-    queued = await queueSalesSummaryScanForProcessing(firstFile);
-    await processQueuedScanRecord(queued.date, queued.record);
-
-    for (const [date, records] of Object.entries(state.scanRecords || {})) {
-      const index = (records || []).findIndex((record) => record?.id === queued.record.id);
-      if (index < 0) continue;
-      const record = records[index];
-      let resultStatus = "";
-      if (record.status === "pending-review" && record.parsed) {
-        if (date !== state.businessDate) switchDate(date);
-        loadPendingScanForReview(index);
-        resultStatus = "Parsed values are loaded into Lottery Totals. Review, then submit.";
-      } else if (record.status === "parse-error") {
-        resultStatus = `Photo saved. Parser error: ${record.processingError || "Could not extract values"}`;
-      }
-      renderScanReview();
-      if (resultStatus) elements.scanParserStatus.textContent = resultStatus;
-      return;
-    }
-  } catch (error) {
-    console.error("Sales Summary queue/parse failed", error);
-    const errorStatus = queued?.record?.id
-      ? `Photo saved. Parser error: ${error.message || "Could not extract values"}`
-      : `Upload error: ${error.message || "Could not save photo"}`;
-    renderScanReview();
-    elements.scanParserStatus.textContent = errorStatus;
-  }
-}
 
 
-async function parseManualInstantScan() {
-  const files = scanDraft.files || [];
-  if (!files.length) return;
-
-  if (!supabaseClient) {
-    elements.scanParserStatus.textContent = "Supabase is not connected, so parsing cannot run yet.";
-    return;
-  }
-
-  elements.applyScanButton.disabled = true;
-  let queued = null;
-  try {
-    queued = await queueManualInstantScanForProcessing(files);
-    await processQueuedScanRecord(queued.date, queued.record);
-
-    for (const [date, records] of Object.entries(state.scanRecords || {})) {
-      const index = (records || []).findIndex((record) => record?.id === queued.record.id);
-      if (index < 0) continue;
-      const record = records[index];
-      let resultStatus = "";
-      if (record.status === "pending-review" && record.parsed) {
-        if (date !== state.businessDate) switchDate(date);
-        loadPendingScanForReview(index);
-        resultStatus = "Parsed values are loaded into Manual Sold. Review, then submit.";
-      } else if (record.status === "parse-error") {
-        resultStatus = `Photos saved. Parser error: ${record.processingError || "Could not extract values"}`;
-      }
-      renderScanReview();
-      if (resultStatus) elements.scanParserStatus.textContent = resultStatus;
-      return;
-    }
-  } catch (error) {
-    console.error("Manual instant queue/parse failed", error);
-    const errorStatus = queued?.record?.id
-      ? `Photos saved. Parser error: ${error.message || "Could not extract values"}`
-      : `Upload error: ${error.message || "Could not save photos"}`;
-    renderScanReview();
-    elements.scanParserStatus.textContent = errorStatus;
-  }
-}
-
-async function parseCurrentScanDraft() {
-  if (scanParseInProgress) return;
-  if (!scanDraft.files?.length) {
-    elements.scanParserStatus.textContent = "Add a photo before parsing.";
-    return;
-  }
-
-  scanParseInProgress = true;
-  elements.parseScanPagesButton.disabled = true;
-  elements.parseScanPagesButton.textContent = "Parsing...";
-  elements.scanParserStatus.textContent = scanDraft.type === "sales-summary"
-    ? "Parsing sales summary..."
-    : `Parsing ${scanDraft.files.length} ticket page${scanDraft.files.length === 1 ? "" : "s"}...`;
-  try {
-    if (scanDraft.type === "sales-summary") {
-      await parseSalesSummaryScan();
-    } else if (scanDraft.type === "manual-instant") {
-      await parseManualInstantScan();
-    } else {
-      elements.scanParserStatus.textContent = "Choose a scan type and photo first.";
-    }
-  } finally {
-    const finalStatus = elements.scanParserStatus.textContent;
-    scanParseInProgress = false;
-    renderScanReview();
-    if (finalStatus && !finalStatus.startsWith("Parsing ")) {
-      elements.scanParserStatus.textContent = finalStatus;
-    }
-  }
-}
-
-
-async function recoverSavedScanAfterParseFailure(queued, error) {
-  if (queued?.record?.id) {
-    await loadCloudState({ quietIfUnchanged: false });
-    renderScanReview();
-    elements.scanParserStatus.textContent = `Photo saved for review. Parser error: ${error.message || "Could not extract values"}`;
-    return;
-  }
-  elements.scanParserStatus.textContent = `Upload error: ${error.message || "Could not save photo"}`;
-}
-
-async function loadParsedScanForReview(recordId, destinationLabel) {
-  await loadCloudState({ quietIfUnchanged: false });
-  for (const [date, records] of Object.entries(state.scanRecords || {})) {
-    const index = (records || []).findIndex((record) => record?.id === recordId);
-    if (index < 0) continue;
-    const record = records[index];
-    if (record.status !== "pending-review" || !record.parsed) {
-      throw new Error(record.processingError || "The parser did not return extracted values.");
-    }
-    if (date !== state.businessDate) switchDate(date);
-    loadPendingScanForReview(index);
-    elements.scanParserStatus.textContent = `Parsed values are loaded into ${destinationLabel}. Review, then submit.`;
-    return record;
-  }
-  throw new Error("The parsed scan could not be found after processing.");
-}
-
-async function handleManualInstantParsedResult(parsed) {
-  const targetDate = parsed.reportDate || state.businessDate;
-  if (targetDate !== state.businessDate) {
-    switchDate(targetDate);
-  }
-  scanDraft.manualReviewValues = buildManualReviewValues(parsed);
-  const parsedTotal = parsedManualInstantTotal(parsed);
-  const autoTotal = calculateInstantSales(targetDate);
-  const isMatch = Math.abs(parsedTotal - autoTotal) < 0.01;
-
-  const pendingRecord = await saveReviewedManualInstantScan(parsed, "pending-review", { autoApplied: false, targetDate });
-  scanDraft.reviewRecordDate = pendingRecord.date;
-  scanDraft.reviewRecordIndex = pendingRecord.index;
-
-  if (isUserRole()) {
-    await showAppNotice({
-      eyebrow: "Upload complete",
-      title: "Complete",
-      body: "Ticket sold pages were uploaded. Manager review is needed before applying them.",
-      confirmText: "OK",
-    });
-    clearScanReview(true);
-    renderCalendar();
-    return;
-  }
-
-  await showAppNotice({
-    eyebrow: isMatch ? "Matched" : "Manager review",
-    title: isMatch ? "Ready to submit" : "Needs Review!",
-    body: isMatch
-      ? `Manual instant matches at ${currency.format(autoTotal)} for ${targetDate}. Review the live Manual Sold cells, then submit below.`
-      : `Manual instant parsed ${currency.format(parsedTotal)}, but auto instant sales are ${currency.format(autoTotal)}. Review the live Manual Sold cells, then submit below.`,
-    confirmText: "Review now",
-  });
-  renderGames();
-  renderTotals();
-  reconcileVisible = true;
-  renderScanReview();
-  renderCalendar();
-}
-
-function applyManualInstantParsedToEntries(parsed, date = state.businessDate) {
-  clearManualMismatchOverride(date);
-  manualInstantMatchedRows(parsed).forEach(({ game, amount }) => {
-    if (!game) return;
-    const entry = getEntry(game, date);
-    entry.manualInstantSold = amount;
-    entry.manualInstantUpdatedBy = currentUserName();
-    entry.manualInstantUpdatedAt = new Date().toISOString();
-    entry.updatedBy = entry.manualInstantUpdatedBy;
-    entry.updatedAt = entry.manualInstantUpdatedAt;
-  });
-  const dayLog = getDayLog(date);
-  dayLog.totals = buildTotals();
-  dayLog.savedAt = new Date().toISOString();
-  state.lastSavedAt = dayLog.savedAt;
-  persistState();
-}
-
-async function saveReviewedManualInstantScan(parsed, status, options = {}) {
-  const targetDate = options.targetDate || parsed.reportDate || state.businessDate;
-  const photos = await uploadScanPhotos(scanDraft.files || [], targetDate);
-  state.scanRecords[targetDate] = state.scanRecords[targetDate] || [];
-  const record = {
-    type: "manual-instant",
-    status,
-    savedAt: new Date().toISOString(),
-    savedBy: currentUserName(),
-    reviewedAt: status === "reviewed" ? new Date().toISOString() : "",
-    reviewedBy: status === "reviewed" ? currentUserName() : "",
-    selectedBusinessDate: state.businessDate,
-    parsedReportDate: targetDate,
-    parsed,
-    autoApplied: Boolean(options.autoApplied),
-    totals: {
-      parsedManualInstant: parsedManualInstantTotal(parsed),
-      instantSales: calculateInstantSales(targetDate),
-      difference: parsedManualInstantTotal(parsed) - calculateInstantSales(targetDate),
-    },
-    photos,
-    photo: photos[0] || null,
-  };
-  state.scanRecords[targetDate].push(record);
-  const index = state.scanRecords[targetDate].length - 1;
-  persistState();
-  await saveCloudState();
-  return { date: targetDate, index, record };
-}
-
-function createScanRecordId() {
-  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
-  return `scan-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-async function queueSalesSummaryScanForBackground(file) {
-  const targetDate = state.businessDate;
-  const photoUpload = await uploadScanPhoto(file, targetDate);
-  if (!photoUpload.url) {
-    throw new Error(photoUpload.error || "Photo upload failed before parsing could start.");
-  }
-  state.scanRecords[targetDate] = state.scanRecords[targetDate] || [];
-  const record = {
-    id: createScanRecordId(),
-    type: "sales-summary",
-    status: "processing",
-    savedAt: new Date().toISOString(),
-    savedBy: currentUserName(),
-    selectedBusinessDate: state.businessDate,
-    parsedReportDate: "",
-    parsed: null,
-    processingStartedAt: new Date().toISOString(),
-    processingError: "",
-    photo: {
-      name: file?.name || "sales-summary.jpg",
-      size: file?.size || 0,
-      url: photoUpload.url || "",
-      uploadError: photoUpload.error || "",
-      dataUrl: "",
-    },
-  };
-  state.scanRecords[targetDate].push(record);
-  persistState();
-  await saveCloudState();
-  return { date: targetDate, index: state.scanRecords[targetDate].length - 1, record };
-}
-
-async function queueManualInstantScanForBackground(files) {
-  const targetDate = state.businessDate;
-  const photos = await uploadScanPhotos(files, targetDate);
-  const uploadedUrls = photos.filter((photo) => photo.url).map((photo) => photo.url);
-  if (!uploadedUrls.length) {
-    const firstError = photos.find((photo) => photo.uploadError)?.uploadError || "Ticket pages failed to upload before parsing could start.";
-    throw new Error(firstError);
-  }
-  state.scanRecords[targetDate] = state.scanRecords[targetDate] || [];
-  const record = {
-    id: createScanRecordId(),
-    type: "manual-instant",
-    status: "processing",
-    savedAt: new Date().toISOString(),
-    savedBy: currentUserName(),
-    selectedBusinessDate: state.businessDate,
-    parsedReportDate: "",
-    parsed: null,
-    processingStartedAt: new Date().toISOString(),
-    processingError: photos.some((photo) => photo.uploadError)
-      ? photos.filter((photo) => photo.uploadError).map((photo) => photo.uploadError).join(" | ")
-      : "",
-    photos,
-    photo: photos[0] || null,
-  };
-  state.scanRecords[targetDate].push(record);
-  persistState();
-  await saveCloudState();
-  return { date: targetDate, index: state.scanRecords[targetDate].length - 1, record };
-}
-
-async function queueSalesSummaryScanForProcessing(file) {
-  const targetDate = state.businessDate;
+async function queueSalesSummaryScanForProcessing(file, targetDate) {
   elements.scanParserStatus.textContent = "Uploading photo - saving to queue...";
   const photoUpload = await uploadScanPhoto(file, targetDate);
   if (!photoUpload.url) {
@@ -4880,6 +4431,7 @@ async function queueSalesSummaryScanForProcessing(file) {
     parsedReportDate: "",
     parsed: null,
     processingStartedAt: new Date().toISOString(),
+    processingDeviceId: DEVICE_ID,
     processingError: "",
     photo: {
       name: file?.name || "sales-summary.jpg",
@@ -4893,15 +4445,14 @@ async function queueSalesSummaryScanForProcessing(file) {
   state.scanRecords[targetDate].push(record);
   persistState();
   await saveCloudState();
+  scanOperationMessage = "Photo saved – extracting values…";
   renderScanReview();
-  elements.scanParserStatus.textContent = "Photo saved - waiting for parser...";
   return { date: targetDate, record };
 }
 
-async function queueManualInstantScanForProcessing(files) {
-  const targetDate = state.businessDate;
+async function queueManualInstantScanForProcessing(files, targetDate, previousPhotos = []) {
   elements.scanParserStatus.textContent = `Uploading ${files.length} ticket photo${files.length === 1 ? "" : "s"} - saving to queue...`;
-  const photos = await uploadScanPhotos(files, targetDate);
+  const photos = [...previousPhotos, ...await uploadScanPhotos(files, targetDate)];
   const uploaded = photos.filter((photo) => photo.url);
   if (!uploaded.length) {
     throw new Error(photos.find((photo) => photo.uploadError)?.uploadError || "Ticket photos failed to upload before parsing could start.");
@@ -4918,6 +4469,7 @@ async function queueManualInstantScanForProcessing(files) {
     parsedReportDate: "",
     parsed: null,
     processingStartedAt: new Date().toISOString(),
+    processingDeviceId: DEVICE_ID,
     processingError: photos.some((photo) => photo.uploadError)
       ? photos.filter((photo) => photo.uploadError).map((photo) => photo.uploadError).join(" | ")
       : "",
@@ -4928,91 +4480,12 @@ async function queueManualInstantScanForProcessing(files) {
   state.scanRecords[targetDate].push(record);
   persistState();
   await saveCloudState();
+  scanOperationMessage = "Photos saved – extracting values…";
   renderScanReview();
-  elements.scanParserStatus.textContent = "Photos saved - waiting for parser...";
   return { date: targetDate, record };
 }
 
-async function savePendingSalesSummaryScan(parsed) {
-  const targetDate = parsed.reportDate || state.businessDate;
-  const photoUpload = await uploadScanPhoto(scanDraft.files[0], targetDate);
-  state.scanRecords[targetDate] = state.scanRecords[targetDate] || [];
-  const record = {
-    id: createScanRecordId(),
-    type: scanDraft.type,
-    status: "pending-review",
-    savedAt: new Date().toISOString(),
-    savedBy: currentUserName(),
-    selectedBusinessDate: state.businessDate,
-    parsedReportDate: parsed.reportDate || "",
-    parsed,
-    photo: {
-      name: scanDraft.files[0]?.name || "sales-summary.jpg",
-      size: scanDraft.files[0]?.size || 0,
-      url: photoUpload.url || "",
-      uploadError: photoUpload.error || "",
-      dataUrl: "",
-    },
-  };
-  state.scanRecords[targetDate].push(record);
-  const index = state.scanRecords[targetDate].length - 1;
-  persistState();
-  await saveCloudState();
-  elements.scanParserStatus.textContent = photoUpload.error
-    ? `Upload saved for review, but photo upload failed: ${photoUpload.error}`
-    : `Upload saved for admin review on ${targetDate}.`;
-  return { date: targetDate, index, record };
-}
 
-function loadPendingScanForReview(index) {
-  const record = state.scanRecords?.[state.businessDate]?.[index];
-  if (!record || record.status !== "pending-review") return;
-  scanDraft = {
-    type: record.type || "sales-summary",
-    files: [],
-    parsed: record.type === "manual-instant"
-      ? normalizeManualInstantParsed(record.parsed || {})
-      : normalizeParsedSalesSummary(record.parsed || {}),
-    salesSummaryReviewValues:
-      record.type === "sales-summary" ? buildSalesSummaryReviewValues(record.parsed || {}) : null,
-    manualReviewValues:
-      record.type === "manual-instant" ? buildManualReviewValues(record.parsed || {}) : null,
-    reviewRecordDate: state.businessDate,
-    reviewRecordIndex: index,
-  };
-  const targetDate = scanDraft.type === "manual-instant"
-    ? normalizeManualInstantParsed(record.parsed || {}).reportDate || state.businessDate
-    : normalizeParsedSalesSummary(record.parsed || {}).reportDate || state.businessDate;
-  if (targetDate !== state.businessDate) switchDate(targetDate);
-  renderGames();
-  renderTillInputs();
-  renderTotals();
-  renderScanReview();
-  elements.scanParserStatus.textContent = "Pending scan loaded. Review values, then submit.";
-}
-
-function primePendingScanDraftForAdmin() {
-  if (!isAdminRole() || scanDraft.files?.length || scanDraft.parsed) return;
-  const savedRecords = state.scanRecords?.[state.businessDate] || [];
-  const pendingIndex = [...savedRecords].map((record, index) => ({ record, index }))
-    .reverse()
-    .find(({ record }) => record.status === "pending-review")?.index;
-  if (pendingIndex === undefined) return;
-  const record = savedRecords[pendingIndex];
-  scanDraft = {
-    type: record.type || "sales-summary",
-    files: [],
-    parsed: record.type === "manual-instant"
-      ? normalizeManualInstantParsed(record.parsed || {})
-      : normalizeParsedSalesSummary(record.parsed || {}),
-    salesSummaryReviewValues:
-      record.type === "sales-summary" ? buildSalesSummaryReviewValues(record.parsed || {}) : null,
-    manualReviewValues:
-      record.type === "manual-instant" ? buildManualReviewValues(record.parsed || {}) : null,
-    reviewRecordDate: state.businessDate,
-    reviewRecordIndex: pendingIndex,
-  };
-}
 
 async function invokeSalesSummaryParser(formData) {
   const functionName = "parse-sales-summary";
@@ -5057,24 +4530,15 @@ function unwrapScanParserPayload(payload = {}) {
   return current && typeof current === "object" ? current : {};
 }
 
-function hasUsableSalesSummaryParse(payload) {
-  const parsed = unwrapScanParserPayload(payload);
-  const knownKeys = [
-    "grossSales", "gross_sales", "onlineGrossSales", "onlineCancels", "online_cancels",
-    "onlineCashes", "online_cashes", "cashlessOnlineOnlySales", "cashless_online_only_sales",
-    "instantCashes", "instant_cashes", "cashlessInstantSales", "cashless_instant_sales",
-    "officePayout", "office_payout", "misprintWithoutCancel", "misprint_without_cancel", "adjustments",
-  ];
-  const recognized = knownKeys.filter((key) => Object.prototype.hasOwnProperty.call(parsed, key));
-  return recognized.length >= 3 && recognized.some((key) => Math.abs(parseScanNumber(parsed[key])) > 0.009);
-}
 
+function hasUsableSalesSummaryParse(payload) {
+  const parsed=normalizeParsedSalesSummary(unwrapScanParserPayload(payload));
+  return summaryKeys.some(key=>readScanNumber(parsed[key])!==null);
+}
 function hasUsableManualInstantParse(payload) {
-  const parsed = unwrapScanParserPayload(payload);
-  const rows = Array.isArray(parsed.totalsByGame) && parsed.totalsByGame.length
-    ? parsed.totalsByGame
-    : Array.isArray(parsed.lines) ? parsed.lines.filter((line) => !line?.duplicate) : [];
-  return rows.some((row) => String(row?.gameNumber ?? row?.game_number ?? row?.game ?? "").replace(/\D/g, ""));
+  const parsed=unwrapScanParserPayload(payload);
+  const rows = Array.isArray(parsed.totalsByGame) && parsed.totalsByGame.length ? parsed.totalsByGame : Array.isArray(parsed.lines) ? parsed.lines.filter(row=>!row?.duplicate) : [];
+  return parsed.noSales === true || rows.some(row=>fixTruncatedGameNumber(row?.gameNumber ?? row?.game_number ?? row?.game) && readScanNumber(row.amount ?? row.total ?? row.sales)!==null);
 }
 
 async function invokeScanParserWithRetry(parser, formData, validator, emptyMessage) {
@@ -5230,264 +4694,123 @@ async function uploadScanPhotos(files, targetDate) {
   return uploads;
 }
 
-function currentParsedSalesSummaryFromReview() {
-  if (scanDraft.salesSummaryReviewValues) {
-    return normalizeParsedSalesSummary({
-      ...(scanDraft.parsed || {}),
-      ...scanDraft.salesSummaryReviewValues,
-    });
-  }
-  const parsed = { ...(scanDraft.parsed || {}) };
-  elements.scanReviewRows.querySelectorAll("[data-scan-field]").forEach((input) => {
-    const key = input.dataset.scanField;
-    if (!key) return;
-    parsed[key] = key === "reportDate" ? input.value : normalizeNumber(input.value);
-  });
-  return normalizeParsedSalesSummary(parsed);
-}
 
-async function handleScanFiles(type, fileList) {
-  const selectedFiles = Array.from(fileList || []);
-  const files = selectedFiles.filter(isSupportedScanImage);
-  if (!files.length) {
-    elements.scanReviewPanel.hidden = false;
-    const scanBody = document.getElementById("scanReviewBody");
-    if (scanBody) scanBody.hidden = false;
-    elements.scanReviewTitle.textContent = "Photo not loaded";
-    elements.scanParserStatus.textContent = selectedFiles.length
-      ? "That file was not recognized as an iPhone/Android photo. Choose a JPG, JPEG, PNG, WEBP, HEIC, or HEIF image."
-      : "No photo was selected.";
-    return;
+async function handleScanFiles(type,fileList,addPages=false) {
+  const date=state.businessDate;
+  if(scanUploadInProgress || scanParseInProgress || !canUseScanDraft(date)) return;
+  const selected=Array.from(fileList || []);
+  if(!selected.length) return;
+  const files=selected.filter(isSupportedScanImage);
+  if(files.length!==selected.length) {
+    scanOperationMessage="Choose readable JPG, PNG, WEBP or HEIC photos."; renderScanReview(); return;
   }
-
-  elements.scanReviewPanel.hidden = false;
-  // Auto-expand the scan body when user actively uploads
-  const scanBody = document.getElementById("scanReviewBody");
-  const toggleBtn = elements.scanReviewPanel.querySelector(".scan-review-toggle");
-  if (scanBody && scanBody.hidden) {
-    scanBody.hidden = false;
-    if (toggleBtn) {
-      toggleBtn.setAttribute("aria-expanded", "true");
-      const label = toggleBtn.querySelector(".toggle-label");
-      if (label) label.textContent = "Hide";
-    }
+  const old = latestPendingScan(type,date);
+  const previousPhotos = addPages && old ? (old.photos?.length ? old.photos : old.photo ? [old.photo] : []).filter(photo=>photo.url) : [];
+  if(old?.reviewDraft) {
+    const ok=await showAppConfirm({title:addPages?"Add pages and recalculate?":"Replace the pending scan?",body:"Your unsent corrections for this report will be recalculated. Previously submitted values are kept.",confirmText:addPages?"Add pages":"Replace scan",cancelText:"Cancel"});
+    if(!ok || date!==state.businessDate) return;
   }
-  elements.scanReviewTitle.textContent = "Compressing photo...";
-  elements.scanReviewRows.innerHTML = "";
-  elements.scanPhotoPreview.innerHTML = "";
-  elements.scanParserStatus.textContent = "Compressing photo...";
-
-  const compressed = [];
+  scanUploadInProgress=true; scanUploadDate=date; scanOperationMessage="Preparing photos…";
+  scanDraft={type,files:[],parsed:null};
+  renderScanReview();
   try {
-    for (const file of files) {
-      compressed.push(await compressScanImage(file));
-    }
-  } catch (error) {
-    compressed.forEach((file) => URL.revokeObjectURL(file.url));
-    console.error("Scan photo preparation failed", error);
-    elements.scanReviewTitle.textContent = "Photo not added";
-    elements.scanParserStatus.textContent = `Photo error: ${error.message || "Could not prepare this image"}. Try taking a new photo in the app.`;
-    return;
-  }
-
-  if (type === "manual-instant" && scanDraft.type === "manual-instant" && !scanDraft.parsed) {
-    scanDraft.files = [...(scanDraft.files || []), ...compressed];
-  } else {
-    (scanDraft.files || []).forEach((file) => URL.revokeObjectURL(file.url));
-    scanDraft = { type, files: compressed, parsed: null, salesSummaryReviewValues: null, manualReviewValues: null };
-  }
-  renderScanReview();
-  if (type === "sales-summary") {
-    parseCurrentScanDraft();
-    return;
-  }
-  if (type === "manual-instant") {
-    elements.scanParserStatus.textContent = `Added ${scanDraft.files.length} ticket page${scanDraft.files.length === 1 ? "" : "s"}. Add every page first, then tap Parse pages.`;
-    const addAnother = await showAppConfirm({
-      eyebrow: "Manual ticket pages",
-      title: `${scanDraft.files.length} page${scanDraft.files.length === 1 ? "" : "s"} added`,
-      body: "Add another ticket history photo, or finish and parse this batch now.",
-      confirmText: "Add page",
-      cancelText: "Finish",
-    });
-    if (addAnother) {
-      elements.manualInstantScanInput.value = "";
-      elements.manualInstantScanInput.click();
-    } else {
-      parseCurrentScanDraft();
-    }
-  }
-}
-
-function clearScanReview(options = {}) {
-  return (async () => {
-    const normalizedOptions = typeof options === "boolean"
-      ? { skipConfirm: options, clearSavedRecords: false }
-      : { skipConfirm: false, clearSavedRecords: true, ...options };
-    const savedRecords = state.scanRecords?.[state.businessDate] || [];
-    const hasReviewContent = Boolean(scanDraft.type || scanDraft.files?.length || scanDraft.parsed || savedRecords.length);
-    if (hasReviewContent && !normalizedOptions.skipConfirm) {
-      const ok = await showAppConfirm({
-        eyebrow: "Clear review",
-        title: "Clear all Reviews",
-        body: `This clears the current review draft and removes all saved sales-summary and instant-sold review entries for ${state.businessDate}. This syncs to the other devices too.`,
-        confirmText: "Yes, clear all",
-        cancelText: "No",
-      });
-      if (!ok) return false;
-    }
-
-    (scanDraft.files || []).forEach((file) => URL.revokeObjectURL(file.url));
-  scanDraft = { type: "", files: [], parsed: null, salesSummaryReviewValues: null, manualReviewValues: null };
-    elements.salesSummaryScanInput.value = "";
-    elements.manualInstantScanInput.value = "";
-    if (normalizedOptions.clearSavedRecords && savedRecords.length) {
-      delete state.scanRecords[state.businessDate];
-      persistState();
-      await saveCloudState();
-      renderCalendar();
-    }
+    for(const file of files) scanDraft.files.push(await compressScanImage(file));
+    if (!supabaseClient) throw new Error("Cloud parser is offline. Reconnect and upload again.");
+    scanOperationMessage="Uploading report photos…"; renderScanReview();
+    scanParseInProgress=true;
+    const queued=type==="sales-summary"
+      ? await queueSalesSummaryScanForProcessing(scanDraft.files[0],date)
+      : await queueManualInstantScanForProcessing(scanDraft.files,date,previousPhotos);
+    await processQueuedScanRecord(date,queued.record);
+  } catch(error) {
+    scanOperationMessage=`Scan failed: ${error.message || "Could not prepare or upload photo"}`;
+  } finally {
+    for(const file of scanDraft.files || []) URL.revokeObjectURL(file.url);
+    scanDraft={type:"",files:[],parsed:null};
+    scanUploadInProgress=false; scanParseInProgress=false; scanUploadDate="";
     renderScanReview();
-    return true;
-  })();
+    if(pendingScanFocus) { const target=pendingScanFocus; pendingScanFocus=null; focusFirstScanCorrection(target.type,target.date); }
+  }
 }
 
-async function applySalesSummaryScan() {
-  if (scanDraft.type === "manual-instant") {
-    applyManualInstantScan();
-    return;
-  }
-  if (scanDraft.type !== "sales-summary" || !scanDraft.parsed) return;
-
-  const parsed = currentParsedSalesSummaryFromReview();
-  const targetDate = parsed.reportDate || state.businessDate;
-  const ok = await showAppConfirm({
-    eyebrow: "Submit scan",
-    title: "Apply Sales Summary to receipt date?",
-    body: `This saves parsed totals to ${targetDate}. If that differs from the current app date, the app will switch to the receipt date first.`,
-    confirmText: "Submit reviewed scan",
-    cancelText: "Keep reviewing",
-  });
-  if (!ok) return;
-
-  if (targetDate !== state.businessDate) {
-    switchDate(targetDate);
-  }
-
-  const appliedTill = normalizeTill({
-    ...state.till,
-    grossSales: parsed.grossSales,
-    onlineCancels: parsed.onlineCancels,
-    onlineCashes: parsed.onlineCashes,
-    cashlessOnlineOnlySales: parsed.cashlessOnlineOnlySales,
-    instantCashes: parsed.instantCashes,
-    cashlessInstantSales: parsed.cashlessInstantSales,
-    officePayout: parsed.officePayout,
-    misprintWithoutCancel: parsed.misprintWithoutCancel,
-    adjustments: parsed.adjustments,
-  });
-  state.till = appliedTill;
-
-  const dayLog = previousDateDraft?.date === state.businessDate ? previousDateDraft.dayLog : getDayLog();
-  dayLog.till = { ...appliedTill };
-  dayLog.cashCounts = { ...state.cashCounts };
-  dayLog.totals = buildTotals();
-  dayLog.savedAt = new Date().toISOString();
-  state.dailyLogs[state.businessDate] = cloneJson(dayLog);
-  previousDateDraft = null;
-
-  state.scanRecords[state.businessDate] = state.scanRecords[state.businessDate] || [];
-  let photoUpload = { url: "", error: "" };
-  if (scanDraft.reviewRecordDate && scanDraft.reviewRecordIndex !== undefined) {
-    const record = state.scanRecords[state.businessDate]?.[scanDraft.reviewRecordIndex];
-    if (record) {
-      record.status = "reviewed";
-      record.reviewedAt = new Date().toISOString();
-      record.reviewedBy = currentUserName();
-      record.parsed = parsed;
-      record.parsedReportDate = parsed.reportDate || record.parsedReportDate || "";
+async function clearScanReview() {
+  if(!isAdminRole() || scanUploadInProgress || scanParseInProgress) return;
+  const date=state.businessDate;
+  const ok=await showAppConfirm({title:"Clear pending scans?",body:`Dismiss unsubmitted scans for ${date}. Photos and previously submitted entries are kept.`,confirmText:"Clear pending",cancelText:"Cancel"});
+  if(!ok || date!==state.businessDate) return;
+  (state.scanRecords[date] || []).forEach(record=>{
+    if(["pending-review","parse-error","processing"].includes(record.status)) {
+      record.status="superseded"; record.processedAt=new Date().toISOString();
     }
-  } else {
-    photoUpload = await uploadScanPhoto(scanDraft.files[0], state.businessDate);
-    state.scanRecords[state.businessDate].push({
-      type: scanDraft.type,
-      status: "reviewed",
-      savedAt: new Date().toISOString(),
-      savedBy: currentUserName(),
-      reviewedAt: new Date().toISOString(),
-      reviewedBy: currentUserName(),
-      selectedBusinessDate: state.businessDate,
-      parsedReportDate: parsed.reportDate || "",
-      parsed,
-      photo: {
-        name: scanDraft.files[0]?.name || "sales-summary.jpg",
-        size: scanDraft.files[0]?.size || 0,
-        url: photoUpload.url || "",
-        uploadError: photoUpload.error || "",
-        dataUrl: "",
-      },
-    });
-  }
-
-  persistState();
-  await saveCloudState();
-  (scanDraft.files || []).forEach((file) => URL.revokeObjectURL(file.url));
-  scanDraft = { type: "", files: [], parsed: null, salesSummaryReviewValues: null, manualReviewValues: null };
-  elements.salesSummaryScanInput.value = "";
-  renderCalendar();
-  renderTillInputs();
-  renderTotals();
-  renderScanReview();
-  elements.scanParserStatus.textContent = photoUpload.error
-    ? `Sales Summary saved to ${state.businessDate}, but photo upload failed: ${photoUpload.error}`
-    : `Sales Summary saved to ${state.businessDate}.`;
+  });
+  for(const type of scanTypes) liveScanDrafts.delete(`${date}:${type}`);
+  scanOperationMessage="Pending scans cleared. Submitted values kept.";
+  persistState(); render();
 }
 
-async function applyManualInstantScan() {
-  if (scanDraft.type !== "manual-instant" || !scanDraft.parsed) return;
-  const parsed = currentParsedManualInstantFromReview();
-  const targetDate = parsed.reportDate || state.businessDate;
-  if (targetDate !== state.businessDate) {
-    switchDate(targetDate);
-  }
-  const parsedTotal = parsedManualInstantTotal(parsed);
-  const autoTotal = calculateInstantSales(targetDate);
-  const ok = await showAppConfirm({
-    eyebrow: "Submit ticket scan",
-    title: "Apply manual instant sold?",
-    body: `This applies parsed manual instant sold of ${currency.format(parsedTotal)} against auto instant sales of ${currency.format(autoTotal)} for ${targetDate}.`,
-    confirmText: "Apply manual sold",
-    cancelText: "Keep reviewing",
-  });
-  if (!ok) return;
-
-  applyManualInstantParsedToEntries(parsed, targetDate);
-
-  if (scanDraft.reviewRecordDate && scanDraft.reviewRecordIndex !== undefined) {
-    const record = state.scanRecords[targetDate]?.[scanDraft.reviewRecordIndex];
-    if (record) {
-      record.status = "reviewed";
-      record.reviewedAt = new Date().toISOString();
-      record.reviewedBy = currentUserName();
-      record.parsed = parsed;
-      record.parsedReportDate = targetDate;
-      record.totals = {
-        parsedManualInstant: parsedManualInstantTotal(parsed),
-        instantSales: calculateInstantSales(targetDate),
-        difference: parsedManualInstantTotal(parsed) - calculateInstantSales(targetDate),
-      };
-    }
-  } else {
-    await saveReviewedManualInstantScan(parsed, "reviewed", { autoApplied: false, targetDate });
-  }
-
-  persistState();
-  await saveCloudState();
-  scanDraft = { type: "", files: [], parsed: null, salesSummaryReviewValues: null, manualReviewValues: null };
-  elements.manualInstantScanInput.value = "";
-  reconcileVisible = true;
+function completeLiveScanDraft(draft, record, parsed) {
+  const now=new Date().toISOString();
+  record.status="reviewed"; record.reviewedBy=currentUserName(); record.reviewedAt=now;
+  record.parsedReportDate=draft.date;
+  record.submittedValues=parsed;
+  delete record.reviewDraft;
+  liveScanDrafts.delete(`${draft.date}:${draft.type}`);
+  markActiveDaySaved("Scan submitted"); persistState();
+  scanOperationMessage=`${scanTypeLabel(draft.type)} submitted for ${draft.date}.`;
   render();
-  elements.scanParserStatus.textContent = `Manual instant sold applied to ${targetDate}.`;
+}
+async function applySalesSummaryScan() {
+  const draft=liveScanDraft("sales-summary");
+  if(!draft || !canUseScanDraft() || scanUploadInProgress || scanParseInProgress) return;
+  const record=matchingScanRecord(draft);
+  if(!record || record.status!=="pending-review" || scanDateProblem(record,draft.date)) return;
+  const issues=summaryKeys.filter(key=>readScanNumber(draft.values[key])===null || (key!=="adjustments" && draft.values[key]<0) || draft.attention[key]);
+  if(issues.length) {
+    scanOperationMessage=`${issues.length} total field(s) need correction. Check the receipt; press Enter to accept a verified value.`;
+    renderScanReview(); focusFirstScanCorrection("sales-summary",draft.date); return;
+  }
+  const ok=await showAppConfirm({title:"Submit lottery totals?",body:`Save the displayed report values to ${draft.date}.`,confirmText:"Submit",cancelText:"Keep editing"});
+  if(!ok || state.businessDate!==draft.date || !canUseScanDraft()) return;
+  const applied=Object.fromEntries(summaryKeys.map(key=>[key,readScanNumber(draft.values[key])]));
+  state.till=normalizeTill({...state.till,...applied});
+  const log=getDayLog(); log.tillFieldUpdatedAt={...(log.tillFieldUpdatedAt || {})};
+  for(const key of summaryKeys) log.tillFieldUpdatedAt[key]=new Date().toISOString();
+  syncActiveDayDraft();
+  completeLiveScanDraft(draft,record,applied);
+}
+async function applyManualInstantScan() {
+  const draft=liveScanDraft("manual-instant");
+  if(!draft || !canUseScanDraft() || scanUploadInProgress || scanParseInProgress) return;
+  const record=matchingScanRecord(draft);
+  if(!record || record.status!=="pending-review" || scanDateProblem(record,draft.date)) return;
+  const missing=inventory.filter(game=>calculateGameSales(game)>0 && !hasDisplayedManualValue(game));
+  if(Object.keys(draft.attention).length || missing.length) {
+    scanOperationMessage="Correct the empty and flagged Manual Sold cells before submitting.";
+    renderScanReview(); focusFirstScanCorrection("manual-instant",draft.date); return;
+  }
+  const mismatches=inventory.filter(game=>manualCellState(game)==="error");
+  const total=calculateDisplayedManualInstantSales(); const auto=calculateInstantSales();
+  const ok=await showAppConfirm({title:mismatches.length || draft.notes.length ? "Submit with differences?" : "Submit manual sold?",
+    body:`Save Manual Sold on ${draft.date}: ${currency.format(total)} vs auto ${currency.format(auto)}.${mismatches.length ? ` ${mismatches.length} game(s) still differ; verify before submitting.` : ""}${draft.notes.length ? " Check any scan warnings and original photos." : ""}`,
+    confirmText:"Submit",cancelText:"Keep correcting"});
+  if(!ok || state.businessDate!==draft.date || !canUseScanDraft()) return;
+  if (inventory.some(game=>Object.hasOwn(draft.values,gameId(game)) && draft.gameNumbers[gameId(game)]!==String(game.bookNumber || ""))) {
+    liveScanDrafts.delete(`${draft.date}:manual-instant`); primePendingScanDraftForAdmin(); render();
+    scanOperationMessage="Inventory changed; verify the updated Manual Sold draft before submitting."; renderScanReview(); return;
+  }
+  clearManualMismatchOverride();
+  const applied={};
+  for(const game of inventory) {
+    const id=gameId(game);
+    if(!Object.hasOwn(draft.values,id)) continue; // untouched saved values stay intact
+    const amount=readScanNumber(draft.values[id]);
+    if(amount===null) continue;
+    const entry=getEntry(game);
+    entry.manualInstantSold=amount; stampEntryFieldUpdate(entry,"manualInstantSold",amount);
+    applied[id]=amount;
+  }
+  syncActiveDayDraft();
+  completeLiveScanDraft(draft,record,applied);
 }
 
 function renderInstantMismatch(instantSales, manualInstant) {
@@ -5546,7 +4869,7 @@ function renderReconciliationRows() {
           <td>${formatGameValue(game)}</td>
           <td>${tickets}</td>
           <td>${currency.format(autoSales)}</td>
-          <td><input data-reconcile-box="${gameId(game)}" type="number" min="0" step="0.01" inputmode="decimal" placeholder="$0.00" value="${hasManual ? formatDecimalInput(manual) : ''}" /></td>
+          <td><input data-reconcile-box="${gameId(game)}" type="number" step="0.01" inputmode="decimal" placeholder="$0.00" value="${hasManual ? formatDecimalInput(manual) : ''}" /></td>
           <td class="${Math.abs(variance)>0.009 || !hasManual ? 'reconcile-mismatch-cell' : 'reconcile-ok-cell'}">${hasManual ? currency.format(variance) : autoSales > 0 ? "Missing" : "-"}</td>
         </tr>
       `;
@@ -5572,10 +4895,7 @@ function renderReconciliationRows() {
       const game = inventory.find((item) => gameId(item) === event.target.dataset.reconcileBox);
       if (!game) return;
       if (isActiveManualReview()) {
-        scanDraft.manualReviewValues = {
-          ...(scanDraft.manualReviewValues || buildManualReviewValues(scanDraft.parsed)),
-          [gameId(game)]: event.target.value === "" ? "" : formatDecimalInput(event.target.value),
-        };
+        acknowledgeScanValue("manual-instant",gameId(game),event.target.value);
       } else {
         getEntry(game).manualInstantSold = event.target.value === "" ? "" : normalizeNumber(event.target.value);
         syncActiveDayDraft();
@@ -5596,9 +4916,9 @@ function renderTotalsDebounced() {
   _renderTotalsTimer = window.setTimeout(() => { _renderTotalsTimer = null; renderTotals(); }, 120);
 }
 
-function updateEntry(game, key, value, row) {
+function updateEntry(game, key, value, row, options = {}) {
   const field = row?.querySelector(`[data-field='${key}']`);
-  if (!canEditActiveDay(field)) {
+  if (!(key === "manualInstantSold" && isActiveManualReview()) && !canEditActiveDay(field)) {
     renderGames();
     renderTotals();
     return;
@@ -5607,15 +4927,14 @@ function updateEntry(game, key, value, row) {
   const entry = getEntry(game);
   const nextValue = value === "" ? "" : normalizeNumber(value);
   const manualPreviewActive = key === "manualInstantSold" && isActiveManualReview();
+  const protectedEdit = !manualPreviewActive && !options.confirmed && shouldPromptForPreviousDateSave(field?.dataset.previousValue, value);
+  if (protectedEdit) return; // Stage in the input until Save, never in the shared snapshot.
   const changed = manualPreviewActive
-    ? String((scanDraft.manualReviewValues || {})[gameId(game)] ?? "") !== String(value === "" ? "" : formatDecimalInput(nextValue))
+    ? String(getDisplayedManualValue(game) ?? "") !== String(nextValue)
     : String(entry[key] ?? "") !== String(nextValue);
 
   if (manualPreviewActive) {
-    scanDraft.manualReviewValues = {
-      ...(scanDraft.manualReviewValues || buildManualReviewValues(scanDraft.parsed)),
-      [gameId(game)]: value === "" ? "" : formatDecimalInput(nextValue),
-    };
+    liveScanDraft("manual-instant").values[gameId(game)] = value === "" ? "" : readScanNumber(value) ?? "";
   } else {
     entry[key] = nextValue;
   }
@@ -5661,16 +4980,13 @@ function updateEntry(game, key, value, row) {
     manualField?.classList.toggle("manual-match-input", stateClass === "match");
   }
 
-  if (!manualPreviewActive) {
+  if (!manualPreviewActive && !protectedEdit) {
     persistIfLiveDate();
   }
   // Debounced to avoid layout thrash on every keystroke during game entry
   renderTotalsDebounced();
-  if (manualPreviewActive) {
-    renderReconciliationRows();
-    renderScanReview();
-  }
-  if (changed && key === "todayEnding") {
+  if (changed && key === "todayEnding" && !protectedEdit) {
+    field?.classList.toggle("scan-needs-input",entryNeedsCorrectionValue(value,game));
     autoCompleteEndingDayIfReady();
   }
 }
@@ -5679,6 +4995,28 @@ function handleEntryKeydown(event, row, fieldName) {
   if (event.key !== "Enter") return;
 
   event.preventDefault();
+  const input = event.currentTarget;
+  if (historicalSaveInProgress) return;
+  const activeScan = fieldName === "manualInstantSold" && isActiveManualReview();
+  if (!activeScan && shouldPromptForPreviousDateSave(input.dataset.previousValue,input.value)) {
+    input.blur(); // the change listener owns the Save dialog and subsequent focus
+    return;
+  }
+  if (activeScan || shouldProtectHistoricalChange()) {
+    if (activeScan) {
+      acknowledgeScanValue("manual-instant",row.dataset.inventoryId,input.value);
+      input.classList.toggle("scan-needs-input",Boolean(liveScanDraft("manual-instant")?.attention[row.dataset.inventoryId]));
+      const game=inventory.find(game=>gameId(game)===row.dataset.inventoryId);
+      if(game) {
+        const error=manualCellState(game)==="error";
+        input.classList.toggle("manual-error-input",error);
+        input.closest("td")?.classList.toggle("manual-mismatch-cell",error);
+      }
+      renderScanReview();
+    }
+    focusCorrection(input);
+    return;
+  }
   const rows = Array.from(elements.gameRows.querySelectorAll("tr"));
   const currentIndex = rows.indexOf(row);
 
@@ -5709,7 +5047,21 @@ function handleGroupedEnterKeydown(event) {
   if (event.key !== "Enter") return;
 
   event.preventDefault();
-  const group = event.currentTarget.dataset.enterGroup;
+  const current = event.currentTarget;
+  const group = current.dataset.enterGroup;
+  if (historicalSaveInProgress) return;
+  if (group === "lottery-totals" && isActiveSalesSummaryReview()) {
+    acknowledgeScanValue("sales-summary",current.id,current.value);
+    current.classList.toggle("scan-needs-input",Boolean(liveScanDraft("sales-summary")?.attention[current.id]));
+    renderScanReview();
+    focusCorrection(current);
+    return;
+  }
+  if (["lottery-totals","cash-counts"].includes(group) && shouldProtectHistoricalChange()) {
+    if(shouldPromptForPreviousDateSave(current.dataset.previousValue,current.value)) current.blur();
+    else focusCorrection(current);
+    return;
+  }
   const currentIndex = Number(event.currentTarget.dataset.enterIndex);
   const nextInput = document.querySelector(`[data-enter-group='${group}'][data-enter-index='${currentIndex + 1}']`);
 
@@ -5754,7 +5106,10 @@ function focusFirstInputInGroup(group) {
 
 function saveDay() {
   if (selectedDateIsClosed()) return;
-
+  if (scanUploadInProgress || scanParseInProgress || scanTypes.some(type=>liveScanDraft(type))) {
+    showAppNotice({title:"Finish report scans first",body:"Submit the auto-filled Lottery Totals and Manual Sold values before completing the day."});
+    return;
+  }
   const dayLog = getDayLog();
   endingEditModeDate = "";
   syncActiveDayDraft({ cashChanged: true });
@@ -5783,7 +5138,7 @@ function allEndingCountsEntered(date = state.businessDate) {
   const entries = state.dailyLogs[date]?.entries || {};
   return inventory.every((game) => {
     const entry = entries[gameId(game)];
-    return entry && entry.todayEnding !== "" && entry.todayEnding !== undefined;
+    return entry && !entryNeedsCorrectionValue(entry.todayEnding,game);
   });
 }
 
@@ -6245,17 +5600,11 @@ async function clearEntryColumn(column) {
     endingEditModeDate = "";
   } else {
     delete dayLog.manualMismatchOverride;
-    if (scanDraft.type === "manual-instant") {
-      const parsedDate = normalizeManualInstantParsed(scanDraft.parsed || {}).reportDate || state.businessDate;
-      if (parsedDate === state.businessDate) {
-        scanDraft = {
-          type: "",
-          files: [],
-          parsed: null,
-          salesSummaryReviewValues: null,
-          manualReviewValues: null,
-        };
-      }
+    const draft=liveScanDraft("manual-instant");
+    if(draft) {
+      const record=matchingScanRecord(draft);
+      if(record) { record.status="superseded"; record.processedAt=new Date().toISOString(); }
+      liveScanDrafts.delete(`${state.businessDate}:manual-instant`);
     }
   }
   state.lastSavedAt = new Date().toISOString();
@@ -7295,34 +6644,25 @@ elements.scanSalesSummaryButton.addEventListener("click", () => {
   elements.salesSummaryScanInput.click();
 });
 elements.scanManualInstantButton.addEventListener("click", () => {
+  addTicketPages=false;
   elements.manualInstantScanInput.value = "";
   elements.manualInstantScanInput.click();
 });
 elements.salesSummaryScanInput.addEventListener("change", (event) => {
   handleScanFiles("sales-summary", event.target.files);
 });
+let addTicketPages=false;
 elements.manualInstantScanInput.addEventListener("change", (event) => {
-  handleScanFiles("manual-instant", event.target.files);
+  const adding=addTicketPages; addTicketPages=false;
+  handleScanFiles("manual-instant",event.target.files,adding);
 });
 elements.addScanPageButton.addEventListener("click", () => {
+  addTicketPages=true;
   elements.manualInstantScanInput.value = "";
   elements.manualInstantScanInput.click();
 });
-elements.parseScanPagesButton.addEventListener("click", () => {
-  parseCurrentScanDraft();
-});
-elements.clearScanReviewButton.addEventListener("click", clearScanReview);
-elements.applyScanButton.addEventListener("click", () => {
-  if (scanDraft.type === "sales-summary") {
-    applySalesSummaryScan();
-    return;
-  }
-  if (scanDraft.type === "manual-instant") {
-    applyManualInstantScan();
-    return;
-  }
-  elements.scanParserStatus.textContent = "No scan is ready to apply.";
-});
+elements.clearScanReviewButton.addEventListener("click",clearScanReview);
+
 elements.pinEntry.addEventListener("input", (event) => {
   const value = event.target.value.replace(/\D/g, "").slice(0, 4);
   event.target.value = value;
@@ -7498,8 +6838,8 @@ updateSortHeaderState();
 const savedSession = loadSessionAccess();
 if (savedSession?.activeView) activeView = savedSession.activeView;
 if (savedSession?.role && savedSession?.user) currentUser = savedSession.user;
-render();
 applyAccessRole(savedSession?.role || null);
+render();
 setActiveView(activeView);
 initCloudSync();
 if (!savedSession?.role) {
